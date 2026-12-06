@@ -87,6 +87,20 @@ RANGE_REPO_LIMIT = 25       # repos per What changed range / shipped list
 RANGE_TITLES = 3            # PR / commit titles per repo when there's no AI paragraph
 LABEL_MAX_CHARS = 80        # built label (a date/time string)
 
+LEFT_OFF_LIMIT = 30         # Left off sessions shown (newest first)
+INFLIGHT_LIMIT = 80         # In Flight rows shown (decision order)
+PACKET_TEXT_CHARS = 4000    # each doc excerpt in a Resume packet
+PACKET_COPY_CHARS = 20_000  # the paste-ready packet behind COPY PACKET
+STATUS_LOG_CHARS = 40_000   # build log tail on the Status view
+
+# Colors for the session / branch status chips, borrowed from the Do next
+# tiers so the same idea reads the same everywhere.
+_SESSION_CHIPS = {"merge": "merge", "finish": "finish", "continue": "open_pr",
+                  "decide": "p1", "complete": "planned", "review": "deploy"}
+_INFLIGHT_CHIPS = {"merge": "merge", "finish": "finish", "continue": "open_pr",
+                   "stale": "aged", "unknown": "other", "complete": "planned"}
+_INFLIGHT_ORDER = ("merge", "finish", "continue", "stale", "unknown", "complete")
+
 SHELL_TITLE = "RepoDoctor snapshot"
 WRONG_PASSPHRASE = "That passphrase didn't unlock this snapshot."
 # Present in every rendered body, never in a published file: site_files()
@@ -760,25 +774,261 @@ def _portfolio_view(value) -> dict:
                 "html_url": _https_url(r.get("html_url")),
                 "pushed_at": _s(r.get("pushed_at")),
                 "open_branches": _n(r.get("open_branches")),
+                "full_name": _s(r.get("full_name")),
             })
         themes.append({"tag": _s(t.get("tag")) or "Untagged", "rows": rows})
     return {"present": isinstance(value, list), "themes": themes,
             "repos": sum(len(t["rows"]) for t in themes)}
 
 
+def packet_id(full_name) -> str:
+    """The page id of a project's Resume packet view: opaque, so a repo name
+    with odd characters can never break an id or a #link."""
+    raw = _s(full_name).lower()
+    return "pj-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12] if raw else ""
+
+
+def _clip_text(value, limit: int) -> str:
+    text = _s(value)
+    return text if len(text) <= limit else text[:limit].rstrip() + "\n\n… (cut here; the rest is in the repo)"
+
+
+def _when(iso_ts) -> str:
+    return central_time(iso_ts) if _parse_ts(iso_ts) else ""
+
+
+def _pr_link(pr) -> dict:
+    pr = _dict(pr)
+    number = _opt_n(pr.get("number"))
+    url = _https_url(pr.get("html_url"))
+    if number is None and not url:
+        return {}
+    state = "merged" if pr.get("merged") or pr.get("merged_at") else (_s(pr.get("state")) or "open")
+    if pr.get("draft") and state == "open":
+        state = "draft"
+    return {"number": number, "url": url, "state": state, "title": _s(pr.get("title"))}
+
+
+def _left_off_view(value, packet_ids: dict) -> dict:
+    present = isinstance(value, dict)
+    lo = _dict(value)
+    rows = []
+    for x in _list(lo.get("sessions")):
+        if not isinstance(x, dict):
+            continue
+        kind = _tier_key(x.get("next_kind"))
+        recap = _dict(x.get("recap"))
+        full = f"{_s(x.get('owner'))}/{_s(x.get('repo'))}"
+        rows.append({
+            "repo": _s(x.get("repo")),
+            "branch": "" if x.get("is_default") else _s(x.get("branch")),
+            "topic": _s(x.get("topic")),
+            "chip": _SESSION_CHIPS.get(kind, "other"),
+            "label": _s(x.get("next_label")) or kind.upper(),
+            "text": _s(x.get("next_text")),
+            "at": _s(x.get("last_activity_at")),
+            "when": _when(x.get("last_activity_at")),
+            "commits": _n(x.get("commit_count")),
+            "pr": _pr_link(x.get("pr")),
+            "headline": _s(recap.get("headline")),
+            "did": _s(recap.get("what_you_did")),
+            "next": _s(recap.get("whats_next")),
+            "session_url": safe_session_url(x.get("session_url")),
+            "packet": packet_ids.get(full.lower(), ""),
+        })
+    rows.sort(key=lambda r: r["at"], reverse=True)
+    return {
+        "present": present,
+        "label": _s(lo.get("label")),
+        "items": rows[:LEFT_OFF_LIMIT],
+        "more": max(0, len(rows) - LEFT_OFF_LIMIT),
+        "failed": _names(lo.get("failed")),
+        "read": present and bool(lo.get("read", True)),
+    }
+
+
+def _inflight_list_view(value, packet_ids: dict, now: datetime.datetime) -> dict:
+    present = isinstance(value, dict)
+    fl = _dict(value)
+    rows = []
+    for x in _list(fl.get("items")):
+        if not isinstance(x, dict):
+            continue
+        kind = _tier_key(x.get("kind"))
+        commits = [c for c in _list(x.get("commits")) if isinstance(c, dict)]
+        full = f"{_s(x.get('owner'))}/{_s(x.get('repo'))}"
+        rows.append({
+            "kind": kind,
+            "chip": _INFLIGHT_CHIPS.get(kind, "other"),
+            "label": _s(x.get("label")) or kind.upper(),
+            "repo": _s(x.get("repo")),
+            "branch": _s(x.get("branch")),
+            "topic": _s(x.get("topic")),
+            "text": _s(x.get("text")),
+            "pr": _pr_link(x.get("pr")),
+            "branch_url": _https_url(x.get("branch_url")),
+            "last": _s(commits[0].get("summary")) if commits else "",
+            "age": _age_text(_opt_n(x.get("age_days"))),
+            "session_url": safe_session_url(x.get("session_url")),
+            "packet": packet_ids.get(full.lower(), ""),
+        })
+    order = {k: i for i, k in enumerate(_INFLIGHT_ORDER)}
+    rows.sort(key=lambda r: order.get(r["kind"], len(order)))
+    shown = rows[:INFLIGHT_LIMIT]
+    groups: list[dict] = []
+    for r in shown:
+        if not groups or groups[-1]["kind"] != r["kind"]:
+            groups.append({"kind": r["kind"], "chip": r["chip"], "label": r["label"], "items": []})
+        groups[-1]["items"].append(r)
+    return {
+        "present": present,
+        "total": len(rows),
+        "groups": groups,
+        "more": len(rows) - len(shown),
+        "failed": _names(fl.get("failed")),
+        "fresh": _freshness(fl.get("gathered_at"), now),
+    }
+
+
+def _packet_view(entry: dict) -> dict | None:
+    pk = _dict(entry.get("packet"))
+    repo = _dict(pk.get("repo"))
+    full = _s(pk.get("full_name")) or f"{_s(repo.get('owner'))}/{_s(repo.get('name'))}"
+    name = _s(repo.get("name")) or full.split("/")[-1]
+    pid = packet_id(full)
+    if not name or not pid:
+        return None
+    summary = _dict(pk.get("summary"))
+    one = _s(entry.get("one_liner")) or _s(summary.get("what_it_does")) or _s(repo.get("description"))
+    inflight_rows = []
+    for i in _list(pk.get("inflight")):
+        if not isinstance(i, dict):
+            continue
+        kind = _tier_key(i.get("kind"))
+        inflight_rows.append({"chip": _INFLIGHT_CHIPS.get(kind, "other"),
+                              "label": _s(i.get("label")) or kind.upper(),
+                              "branch": _s(i.get("branch")), "topic": _s(i.get("topic")),
+                              "text": _s(i.get("text")), "pr": _pr_link(i.get("pr")),
+                              "session_url": safe_session_url(i.get("session_url"))})
+    session_rows = []
+    for x in _list(pk.get("recent_sessions"))[:8]:
+        if not isinstance(x, dict):
+            continue
+        kind = _tier_key(x.get("next_kind"))
+        session_rows.append({"chip": _SESSION_CHIPS.get(kind, "other"),
+                             "label": _s(x.get("next_label")) or kind.upper(),
+                             "topic": _s(x.get("topic")),
+                             "branch": "" if x.get("is_default") else _s(x.get("branch")),
+                             "when": _when(x.get("last_activity_at")),
+                             "commits": _n(x.get("commit_count")),
+                             "session_url": safe_session_url(x.get("session_url"))})
+    actions = []
+    for a in _list(pk.get("tracker_actions")):
+        if isinstance(a, dict) and _s(a.get("title")):
+            actions.append({"id": _s(a.get("id")), "priority": _s(a.get("priority")).upper()[:3],
+                            "title": _s(a.get("title"))})
+    return {
+        "id": pid,
+        "name": name,
+        "full_name": full,
+        "one_liner": one,
+        "category": _s(pk.get("category")),
+        "groups": [g for g in (_s(x) for x in _list(pk.get("groups"))) if g][:6],
+        "last_push": _s(pk.get("last_push")),
+        "html_url": _https_url(repo.get("html_url")),
+        "languages": [l for l in (_s(x) for x in _list(pk.get("languages"))) if l][:4],
+        "docs_missing": [d for d in (_s(x) for x in _list(pk.get("docs_missing"))) if d][:8],
+        "first_prompt": _s(pk.get("first_prompt")),
+        "session_url": safe_session_url(pk.get("session_url")),
+        "session_topic": _s(pk.get("session_topic")),
+        "inflight": inflight_rows,
+        "open_count": sum(1 for r in inflight_rows if r["chip"] != "planned"),
+        "sessions": session_rows,
+        "recent_label": _s(pk.get("recent_label")),
+        "actions": actions[:8],
+        "planned": [t for t in (_s(x) for x in _list(pk.get("planned_steps"))) if t][:6],
+        "status_excerpt": _clip_text(pk.get("status_excerpt"), PACKET_TEXT_CHARS),
+        "status_source": _s(pk.get("status_source")) or "PROJECT_STATUS.md",
+        "notes_excerpt": _clip_text(pk.get("notes_excerpt"), PACKET_TEXT_CHARS),
+        "errors": [e for e in (_s(x) for x in _list(pk.get("errors"))) if e][:4],
+        "copy": _clip_text(entry.get("markdown"), PACKET_COPY_CHARS),
+    }
+
+
+def _projects_view(value) -> dict:
+    present = isinstance(value, dict)
+    pj = _dict(value)
+    items, seen = [], set()
+    for e in _list(pj.get("items")):
+        if not isinstance(e, dict):
+            continue
+        v = _packet_view(e)
+        if v and v["id"] not in seen:
+            seen.add(v["id"])
+            items.append(v)
+    return {"present": present, "items": items, "quiet": _n(pj.get("quiet")),
+            "days": _n(pj.get("days"))}
+
+
+_BUILT_BY = {"github": "GitHub", "mac": "RepoDoctor on your Mac"}
+
+
+def _status_view(value, built_by: str) -> dict:
+    present = isinstance(value, dict)
+    st = _dict(value)
+    phases = []
+    for ph in _list(st.get("phases")):
+        if isinstance(ph, dict) and _s(ph.get("name")):
+            phases.append({"name": _s(ph.get("name")), "seconds": round(_n(ph.get("ms")) / 1000, 1),
+                           "note": _s(ph.get("note")), "ok": ph.get("ok", True) is not False})
+    log = _s(st.get("log"))
+    if len(log) > STATUS_LOG_CHARS:
+        log = "… (older lines cut)\n" + log[-STATUS_LOG_CHARS:]
+    return {
+        "present": present,
+        "built_by": _BUILT_BY.get(built_by, _BUILT_BY["mac"]),
+        "trigger": _s(st.get("trigger")),
+        "schedule": _s(st.get("schedule")),
+        "actions_url": _https_url(st.get("actions_url")),
+        "elapsed": round(_n(st.get("elapsed_ms")) / 1000, 1),
+        "phases": phases,
+        "warnings": [w for w in (_s(x) for x in _list(st.get("warnings"))) if w][:12],
+        "counts": [{"label": _s(c.get("label")), "n": _n(c.get("n"))}
+                   for c in _list(st.get("counts")) if isinstance(c, dict) and _s(c.get("label"))][:12],
+        "log": log,
+        "log_copy": ("RepoDoctor hosted site build log. Please read it, find the root cause of any "
+                     "error or warning, and fix it.\n\n" + log) if log else "",
+    }
+
+
 def build_view(data: dict, now: datetime.datetime | None = None) -> dict:
     """Normalize the snapshot `data` dict (see render_body) for the template."""
     data = data if isinstance(data, dict) else {}
-    now = now or _now()
+    # "N days before this snapshot" is measured from the snapshot's own build
+    # time, not the clock at render time: a page rendered later (a test, a
+    # re-render) must say the same thing the published one did.
+    now = now or _parse_ts(data.get("built_at")) or _now()
+    built_by = "github" if _s(data.get("built_by")) == "github" else "mac"
+    projects = _projects_view(data.get("projects"))
+    packet_ids = {p["full_name"].lower(): p["id"] for p in projects["items"]}
+    portfolio = _portfolio_view(data.get("portfolio"))
+    for theme in portfolio["themes"]:
+        for row in theme["rows"]:
+            row["packet"] = packet_ids.get(row.pop("full_name", "").lower(), "")
     return {
         "built_label": _clean_label(data.get("built_label")) or make_built_label(now),
+        "built_by": built_by,
         "inflight": _freshness(data.get("inflight_gathered_at"), now),
         "activity": _freshness(data.get("activity_fetched_at"), now),
         "do_next": _do_next_view(data.get("do_next")),
+        "left_off": _left_off_view(data.get("left_off"), packet_ids),
+        "inflight_list": _inflight_list_view(data.get("inflight_list"), packet_ids, now),
         "review": _review_view(data.get("review")),
         "review_week_label": _s(data.get("review_week_label")),
         "ranges": _ranges_view(data.get("ranges")),
-        "portfolio": _portfolio_view(data.get("portfolio")),
+        "portfolio": portfolio,
+        "projects": projects,
+        "status": _status_view(data.get("status"), built_by),
         "marker": BODY_MARKER,
     }
 
@@ -974,6 +1224,44 @@ SHELL_SCRIPT = r"""
     lock.setAttribute("aria-busy", on ? "true" : "false");
   }
 
+  function focusQuietly(h) {
+    if (!h) { return; }
+    h.setAttribute("tabindex", "-1");
+    try { h.focus({ preventScroll: true }); } catch (e) { h.focus(); }
+  }
+
+  // One screen at a time. The body's [data-view] sections are the screens;
+  // the URL's #hash names a screen or an anchor inside one (the first
+  // screen shows by default), and that screen's tab is marked current.
+  // A body without [data-view] sections simply shows everything.
+  function route(fromShow) {
+    var views = content.querySelectorAll("[data-view]");
+    if (!views.length) { return; }
+    var id = "";
+    try { id = decodeURIComponent((window.location.hash || "").slice(1)); } catch (e) { id = ""; }
+    var target = id ? document.getElementById(id) : null;
+    if (target && !content.contains(target)) { target = null; }
+    var view = target && target.closest ? target.closest("[data-view]") : null;
+    if (!view) { view = views[0]; target = null; }
+    for (var i = 0; i < views.length; i++) { views[i].hidden = views[i] !== view; }
+    var current = view.getAttribute("data-nav-parent") || view.id;
+    var tabs = content.querySelectorAll("[data-nav]");
+    for (var j = 0; j < tabs.length; j++) {
+      if (tabs[j].getAttribute("data-nav") === current) {
+        tabs[j].setAttribute("aria-current", "page");
+        try { tabs[j].scrollIntoView({ block: "nearest", inline: "nearest" }); } catch (e) { /* old browser */ }
+      } else {
+        tabs[j].removeAttribute("aria-current");
+      }
+    }
+    if (target && target !== view) {
+      target.scrollIntoView();
+    } else if (!fromShow) {
+      window.scrollTo(0, 0);
+      focusQuietly(view.querySelector("h2"));
+    }
+  }
+
   function show(html) {
     content.innerHTML = html;
     lock.hidden = true;
@@ -982,11 +1270,8 @@ SHELL_SCRIPT = r"""
     setBusy(false);
     setStatus("");
     window.scrollTo(0, 0);
-    var h = content.querySelector("h1");
-    if (h) {
-      h.setAttribute("tabindex", "-1");
-      try { h.focus({ preventScroll: true }); } catch (e) { h.focus(); }
-    }
+    focusQuietly(content.querySelector("h1"));
+    route(true);
   }
 
   function relock(message) {
@@ -1098,6 +1383,9 @@ SHELL_SCRIPT = r"""
     relock("Locked. This device no longer remembers the passphrase.");
   });
   document.addEventListener("click", onCopyClick);
+  window.addEventListener("hashchange", function () {
+    if (!app.hidden) { route(false); }
+  });
 
   // Only pages that offer "Remember" (not the Mac's preview) read storage.
   function savedOnLoad() {

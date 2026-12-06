@@ -23,16 +23,22 @@
   </ul>
 </header>
 
+{# One screen at a time: the shell shows the [data-view] section the URL's
+   #hash points into (the first one by default) and marks its tab. Without
+   the shell every section simply shows, one after another. #}
 <nav class="sn-nav" aria-label="Snapshot sections">
-  <a href="#sn-next">Do next</a>
-  <a href="#sn-review">Review</a>
-  <a href="#sn-changed">Changed</a>
-  <a href="#sn-portfolio">Portfolio</a>
+  <a href="#sn-next" data-nav="sn-next">Do next</a>
+  <a href="#sn-left" data-nav="sn-left">Left off</a>
+  <a href="#sn-flight" data-nav="sn-flight">In flight</a>
+  <a href="#sn-review" data-nav="sn-review">Review</a>
+  <a href="#sn-changed" data-nav="sn-changed">Changed</a>
+  <a href="#sn-portfolio" data-nav="sn-portfolio">Portfolio</a>
+  <a href="#sn-projects" data-nav="sn-projects">Projects</a>
 </nav>
 
 {# 1. Do next -------------------------------------------------------------- #}
 {% set dn = v.do_next %}
-<section class="sn-section" id="sn-next" aria-labelledby="sn-next-h">
+<section class="sn-section" id="sn-next" data-view aria-labelledby="sn-next-h">
   <div class="sn-head">
     <h2 id="sn-next-h">Do next</h2>
     {% if dn.total %}<span class="sn-n">{{ dn.total|plural('item') }}</span>{% endif %}
@@ -63,9 +69,85 @@
   {% endif %}
 </section>
 
+{# 1b. Where you left off (recent sessions) ----------------------------------- #}
+{% set lo = v.left_off %}
+<section class="sn-section" id="sn-left" data-view aria-labelledby="sn-left-h">
+  <div class="sn-head">
+    <h2 id="sn-left-h">Where you left off</h2>
+    {% if lo.label %}<span class="sn-sub">{{ lo.label }}</span>{% endif %}
+    {% if lo['items'] %}<span class="sn-n">{{ (lo['items']|length + lo.more)|plural('session') }}</span>{% endif %}
+  </div>
+  {% if not lo.present %}
+  <p class="sn-empty">Recent sessions weren't included in this snapshot.</p>
+  {% else %}
+  {% if lo.failed %}{{ p.failed_note(lo.failed) }}{% endif %}
+  {% if lo['items'] %}
+  <ol class="sn-list">
+    {% for s in lo['items'] %}
+    <li class="sn-item sn-tier-{{ s.chip }}">
+      <div class="sn-item-head">
+        <span class="sn-chip sn-chip-{{ s.chip }}">{{ s.label }}</span>
+        <strong class="sn-repo">{{ s.repo }}</strong>
+        {% if s.branch %}<span class="sn-branch">{{ s.branch }}</span>{% endif %}
+      </div>
+      {% if s.headline or s.topic %}<p class="sn-title">{{ s.headline or s.topic }}</p>{% endif %}
+      {% if s.did %}<p class="sn-why">{{ s.did }}</p>{% endif %}
+      {% if s.next or s.text %}<p class="sn-why"><span class="sn-lead">Next:</span> {{ s.next or s.text }}</p>{% endif %}
+      {{ p.row_actions(s) }}
+    </li>
+    {% endfor %}
+  </ol>
+  {% if lo.more %}<p class="sn-more">+{{ lo.more|plural('older session') }} on your Mac (Yesterday).</p>{% endif %}
+  {% elif lo.failed %}
+  <p class="sn-empty">No sessions found in the repos GitHub could read.</p>
+  {% else %}
+  <p class="sn-empty">No commits or PRs in {{ lo.label or 'this window' }}.</p>
+  {% endif %}
+  {% endif %}
+</section>
+
+{# 1c. In flight (every unmerged branch and open PR) ------------------------- #}
+{% set fl = v.inflight_list %}
+<section class="sn-section" id="sn-flight" data-view aria-labelledby="sn-flight-h">
+  <div class="sn-head">
+    <h2 id="sn-flight-h">In flight</h2>
+    {% if fl.total %}<span class="sn-n">{{ fl.total|plural('branch', 'branches') }}</span>{% endif %}
+    {% if fl.fresh.label %}<span class="sn-sub{{ ' is-stale' if fl.fresh.days }}">read {{ fl.fresh.label }}</span>{% endif %}
+  </div>
+  {% if not fl.present %}
+  <p class="sn-empty">Branches and PRs weren't read for this snapshot.</p>
+  {% else %}
+  {% if fl.failed %}{{ p.failed_note(fl.failed) }}{% endif %}
+  {% if fl.groups %}
+  <p class="sn-tally" aria-label="Branches by status">
+    {% for g in fl.groups %}<a class="sn-chip sn-chip-{{ g.chip }}" href="#sn-fl-{{ g.kind }}">{{ g.label }}<strong>{{ g['items']|length }}</strong></a>{% endfor %}
+  </p>
+  {% for g in fl.groups %}
+  <h3 class="sn-h3 sn-tier-anchor" id="sn-fl-{{ g.kind }}"><span class="sn-chip sn-chip-{{ g.chip }}">{{ g.label }}</span><span class="sn-n">{{ g['items']|length }}</span></h3>
+  <ol class="sn-list">
+    {% for x in g['items'] %}
+    <li class="sn-item sn-tier-{{ x.chip }}">
+      <div class="sn-item-head"><strong class="sn-repo">{{ x.repo }}</strong><span class="sn-branch">{{ x.branch }}</span></div>
+      {% if x.topic %}<p class="sn-title">{{ x.topic }}</p>{% endif %}
+      {% if x.text %}<p class="sn-why">{{ x.text }}</p>{% endif %}
+      {% if x.last %}<p class="sn-why"><span class="sn-lead">Last commit:</span> {{ x.last }}</p>{% endif %}
+      {{ p.row_actions(x) }}
+    </li>
+    {% endfor %}
+  </ol>
+  {% endfor %}
+  {% if fl.more %}<p class="sn-more">+{{ fl.more|plural('more branch', 'more branches') }} on your Mac (In Flight).</p>{% endif %}
+  {% elif fl.failed %}
+  <p class="sn-empty">No open branches in the repos GitHub could read.</p>
+  {% else %}
+  <p class="sn-empty">Every branch is merged. Nothing in flight.</p>
+  {% endif %}
+  {% endif %}
+</section>
+
 {# 2. Weekly review --------------------------------------------------------- #}
 {% set rv = v.review %}
-<section class="sn-section" id="sn-review" aria-labelledby="sn-review-h">
+<section class="sn-section" id="sn-review" data-view aria-labelledby="sn-review-h">
   <div class="sn-head">
     <h2 id="sn-review-h">Weekly review</h2>
     {% if v.review_week_label %}<span class="sn-sub">{{ v.review_week_label }}</span>{% endif %}
@@ -156,7 +238,7 @@
 </section>
 
 {# 3. What changed --------------------------------------------------------- #}
-<section class="sn-section" id="sn-changed" aria-labelledby="sn-changed-h">
+<section class="sn-section" id="sn-changed" data-view aria-labelledby="sn-changed-h">
   <div class="sn-head"><h2 id="sn-changed-h">What changed</h2></div>
   {% if not v.ranges %}
   <p class="sn-empty">What changed wasn't included in this snapshot.</p>
@@ -206,7 +288,7 @@
 
 {# 4. Portfolio ------------------------------------------------------------- #}
 {% set pf = v.portfolio %}
-<section class="sn-section" id="sn-portfolio" aria-labelledby="sn-portfolio-h">
+<section class="sn-section" id="sn-portfolio" data-view aria-labelledby="sn-portfolio-h">
   <div class="sn-head">
     <h2 id="sn-portfolio-h">Portfolio</h2>
     {% if pf.repos %}<span class="sn-n">{{ pf.repos|plural('repo') }} · tap one for its health</span>{% endif %}
@@ -231,7 +313,7 @@
           {% if r.pushed_at|central_date or r.open_branches %}
           <p class="sn-sub">{% if r.pushed_at|central_date %}Last push {{ r.pushed_at|central_date }}{% endif %}{% if r.pushed_at|central_date and r.open_branches %} · {% endif %}{% if r.open_branches %}{{ r.open_branches|plural('open branch', 'open branches') }}{% endif %}</p>
           {% endif %}
-          {% if r.html_url %}<div class="sn-actions"><a class="sn-btn" href="{{ r.html_url }}" target="_blank" rel="noopener noreferrer">GITHUB <span aria-hidden="true">&#8599;</span><span class="sn-sr"> (opens in a new tab)</span></a></div>{% endif %}
+          {% if r.html_url or r.packet %}<div class="sn-actions">{% if r.packet %}<a class="sn-btn" href="#{{ r.packet }}">RESUME PACKET</a>{% endif %}{% if r.html_url %}<a class="sn-btn" href="{{ r.html_url }}" target="_blank" rel="noopener noreferrer">GITHUB <span aria-hidden="true">&#8599;</span><span class="sn-sr"> (opens in a new tab)</span></a>{% endif %}</div>{% endif %}
         </div>
       </details>
     </li>
@@ -240,5 +322,144 @@
   {% endfor %}
 </section>
 
-<footer class="sn-foot">Read-only snapshot. Published from RepoDoctor on your Mac.</footer>
+{# 5. Projects: one Resume packet per recently active project --------------- #}
+{% set pj = v.projects %}
+<section class="sn-section" id="sn-projects" data-view aria-labelledby="sn-projects-h">
+  <div class="sn-head">
+    <h2 id="sn-projects-h">Projects</h2>
+    {% if pj['items'] %}<span class="sn-n">{{ pj['items']|length }} recently active · tap one to resume it</span>{% endif %}
+  </div>
+  {% if not pj.present %}
+  <p class="sn-empty">Resume packets weren't included in this snapshot.</p>
+  {% elif not pj['items'] %}
+  <p class="sn-empty">No project was pushed to recently.</p>
+  {% else %}
+  <ul class="sn-pj">
+    {% for x in pj['items'] %}
+    <li><a class="sn-pj-link" href="#{{ x.id }}">
+      <strong class="sn-repo">{{ x.name }}</strong>
+      {% if x.one_liner %}<span class="sn-pf-one">{{ x.one_liner }}</span>{% endif %}
+      <span class="sn-sub">{% if x.last_push|central_date %}Last push {{ x.last_push|central_date }}{% endif %}{% if x.last_push|central_date and x.open_count %} · {% endif %}{% if x.open_count %}{{ x.open_count|plural('open branch', 'open branches') }}{% endif %}</span>
+    </a></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if pj.quiet %}<p class="sn-foot-note">{{ pj.quiet|plural('quieter project') }} (no push in {{ pj.days }} days) {{ 'is' if pj.quiet == 1 else 'are' }} on Portfolio.</p>{% endif %}
+</section>
+
+{% for x in pj['items'] %}
+<section class="sn-section sn-packet" id="{{ x.id }}" data-view data-nav-parent="sn-projects" aria-labelledby="{{ x.id }}-h">
+  <p class="sn-back"><a href="#sn-projects"><span aria-hidden="true">&larr;</span> All projects</a></p>
+  <div class="sn-head">
+    <h2 id="{{ x.id }}-h">{{ x.name }}</h2>
+    <span class="sn-sub">Resume packet</span>
+  </div>
+  {% if x.one_liner %}<p class="sn-overview">{{ x.one_liner }}</p>{% endif %}
+  <p class="sn-sub sn-facts">{% if x.category %}{{ x.category }} · {% endif %}{% if x.last_push|central_date %}Last push {{ x.last_push|central_date }}{% endif %}{% if x.languages %} · {{ x.languages|join(', ') }}{% endif %}{% if x.groups %} · {{ x.groups|join(', ') }}{% endif %}</p>
+  <div class="sn-actions">
+    {% if x.session_url %}{{ p.session_link(x.session_url) }}{% endif %}
+    {% if x.copy %}<button type="button" class="sn-btn js-copy" data-copy="{{ x.copy }}" title="Copy the whole packet to paste into a fresh Claude Code session">COPY PACKET</button>{% endif %}
+    {% if x.html_url %}<a class="sn-btn" href="{{ x.html_url }}" target="_blank" rel="noopener noreferrer">GITHUB <span aria-hidden="true">&#8599;</span><span class="sn-sr"> (opens in a new tab)</span></a>{% endif %}
+  </div>
+  {% if x.errors %}<p class="sn-note">{{ x.errors|join(' ') }}</p>{% endif %}
+
+  {% if x.first_prompt %}
+  <h3 class="sn-h3">Start here</h3>
+  <div class="sn-item sn-tier-planned">
+    <p class="sn-title">{{ x.first_prompt }}</p>
+    <div class="sn-actions"><button type="button" class="sn-btn js-copy" data-copy="{{ x.first_prompt }}" title="Copy this opening prompt for Claude Code">COPY PROMPT</button></div>
+  </div>
+  {% endif %}
+
+  <h3 class="sn-h3">Open branches and PRs <span class="sn-n">{{ x.inflight|length }}</span></h3>
+  {% if x.inflight %}
+  <ol class="sn-list">
+    {% for i in x.inflight %}
+    <li class="sn-item sn-tier-{{ i.chip }}">
+      <div class="sn-item-head"><span class="sn-chip sn-chip-{{ i.chip }}">{{ i.label }}</span><span class="sn-branch">{{ i.branch }}</span></div>
+      {% if i.topic %}<p class="sn-title">{{ i.topic }}</p>{% endif %}
+      {% if i.text %}<p class="sn-why">{{ i.text }}</p>{% endif %}
+      {{ p.row_actions(i) }}
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p class="sn-empty">Nothing open: every branch is merged.</p>
+  {% endif %}
+
+  <h3 class="sn-h3">Recent sessions{% if x.recent_label %} <span class="sn-n">{{ x.recent_label }}</span>{% endif %}</h3>
+  {% if x.sessions %}
+  <ol class="sn-list">
+    {% for s in x.sessions %}
+    <li class="sn-item sn-tier-{{ s.chip }}">
+      <div class="sn-item-head"><span class="sn-chip sn-chip-{{ s.chip }}">{{ s.label }}</span>{% if s.branch %}<span class="sn-branch">{{ s.branch }}</span>{% endif %}</div>
+      {% if s.topic %}<p class="sn-title">{{ s.topic }}</p>{% endif %}
+      {{ p.row_actions(s) }}
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p class="sn-empty">No commits or PRs in {{ x.recent_label or 'the last two weeks' }}.</p>
+  {% endif %}
+
+  {% if x.actions %}
+  <h3 class="sn-h3">Open tracker actions <span class="sn-n">{{ x.actions|length }}</span></h3>
+  <ul class="sn-titles sn-steps">
+    {% for a in x.actions %}<li>{% if a.priority %}<span class="sn-chip sn-chip-{{ 'p0' if a.priority == 'P0' else ('p1' if a.priority == 'P1' else 'other') }}">{{ a.priority }}</span> {% endif %}{% if a.id %}{{ a.id }}: {% endif %}{{ a.title }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+
+  {% if x.planned %}
+  <h3 class="sn-h3">Planned next steps</h3>
+  <ol class="sn-titles sn-steps">{% for t in x.planned %}<li>{{ t }}</li>{% endfor %}</ol>
+  {% endif %}
+
+  {% if x.status_excerpt %}
+  <details class="sn-range sn-docbox">
+    <summary><span class="sn-range-name">Where the docs say we are</span><span class="sn-sub">{{ x.status_source }}</span></summary>
+    <pre class="sn-doc">{{ x.status_excerpt }}</pre>
+  </details>
+  {% endif %}
+  {% if x.notes_excerpt %}
+  <details class="sn-range sn-docbox">
+    <summary><span class="sn-range-name">Latest session notes</span><span class="sn-sub">SESSION_NOTES.md</span></summary>
+    <pre class="sn-doc">{{ x.notes_excerpt }}</pre>
+  </details>
+  {% endif %}
+  {% if x.docs_missing %}<p class="sn-foot-note">Missing docs: {{ x.docs_missing|join(', ') }}.</p>{% endif %}
+</section>
+{% endfor %}
+
+{# 6. Status: when, how, and the build log -------------------------------------- #}
+{% set st = v.status %}
+<section class="sn-section" id="sn-status" data-view aria-labelledby="sn-status-h">
+  <div class="sn-head"><h2 id="sn-status-h">Status</h2></div>
+  <p class="sn-kpi-line">Built {{ v.built_label }} by {{ st.built_by }}{% if st.trigger %}, {{ st.trigger }}{% endif %}{% if st.elapsed %}, in {{ st.elapsed }} seconds{% endif %}.</p>
+  {% if st.schedule %}<p class="sn-sub">{{ st.schedule }}</p>{% endif %}
+  {% if st.actions_url %}
+  <div class="sn-actions"><a class="sn-btn" href="{{ st.actions_url }}" target="_blank" rel="noopener noreferrer">REFRESH NOW ON GITHUB <span aria-hidden="true">&#8599;</span><span class="sn-sr"> (opens in a new tab)</span></a></div>
+  <p class="sn-foot-note">On GitHub, click <strong>Run workflow</strong>, then <strong>Run workflow</strong> again. A fresh copy lands here in about five minutes. Or use RUN NOW in Settings on your Mac.</p>
+  {% endif %}
+  {% for w in st.warnings %}<p class="sn-note">{{ w }}</p>{% endfor %}
+  {% if st.counts %}
+  <ul class="sn-titles">{% for c in st.counts %}<li>{{ c.label }}: {{ c.n|commas }}</li>{% endfor %}</ul>
+  {% endif %}
+  {% if st.phases %}
+  <h3 class="sn-h3">Steps</h3>
+  <ul class="sn-titles">{% for ph in st.phases %}<li>{{ ph.name }}: {{ ph.seconds }}s{% if ph.note %} ({{ ph.note }}){% endif %}{% if not ph.ok %} <span class="sn-chip sn-chip-p0">PROBLEM</span>{% endif %}</li>{% endfor %}</ul>
+  {% endif %}
+  {% if st.log %}
+  <details class="sn-range sn-docbox">
+    <summary><span class="sn-range-name">Build log</span><span class="sn-sub">for debugging</span></summary>
+    <div class="sn-range-body">
+      <div class="sn-actions"><button type="button" class="sn-btn js-copy" data-copy="{{ st.log_copy }}" title="Copy the log with a note for Claude Code">COPY FOR CLAUDE CODE</button></div>
+      <pre class="sn-doc">{{ st.log }}</pre>
+    </div>
+  </details>
+  {% elif not st.present %}
+  <p class="sn-empty">This copy was published from your Mac. Its log is in Settings → Debug log there.</p>
+  {% endif %}
+</section>
+
+<footer class="sn-foot">{% if v.built_by == 'github' %}Read-only. Rebuilt automatically by GitHub from RepoDoctor.{% else %}Read-only snapshot. Published from RepoDoctor on your Mac.{% endif %} <a href="#sn-status">Status &amp; build log</a></footer>
 </div>

@@ -735,19 +735,29 @@ def _scan_repos_parallel(client, repos: list[dict]) -> list[dict]:
 @app.route("/scan", methods=["POST"])
 @_require_auth
 def scan():
-    global _scan_results, _activity_cache, _activity_ranges
-    _activity_cache = None
-    _activity_ranges = {}
     client = _get_github_client()
     if not client:
         flash("Not authenticated with GitHub.", "error")
         return redirect(url_for("dashboard"))
+    # NOTE: GitHubAuthError (401 anywhere in the scan) propagates to the
+    # global handler, which flashes GITHUB_AUTH_REMEDY and redirects.
+    result = _perform_scan(client)
+    flash(f"Scan complete: {result['total_repos']} repos, {result['total_branches']} total branches found.",
+          "success")
+    _hosted_sync_in_background("scan")
+    return redirect(url_for("dashboard"))
 
+
+def _perform_scan(client) -> dict:
+    """Scan every repo (minus Settings' excluded ones) and make it the
+    current scan, saved to disk. Shared by the Scan button and the hosted
+    site's GitHub build (hosted_build.py). Returns the scan."""
+    global _scan_results, _activity_cache, _activity_ranges
+    _activity_cache = None
+    _activity_ranges = {}
     prefs = models.get_preferences()
     excluded = set(prefs.get("excluded_repos", []))
 
-    # NOTE: GitHubAuthError (401 anywhere in the scan) propagates to the
-    # global handler, which flashes GITHUB_AUTH_REMEDY and redirects.
     t0 = time.monotonic()
     repos = client.get_repos()
     to_scan = [r for r in repos
@@ -775,9 +785,7 @@ def scan():
     models.log_action("scan", "all", "all",
                       f"Scanned {len(results)} repos, {_scan_results['total_branches']} total branches "
                       f"in {elapsed:.1f}s ({error_count} errors)")
-
-    flash(f"Scan complete: {len(results)} repos, {_scan_results['total_branches']} total branches found.", "success")
-    return redirect(url_for("dashboard"))
+    return _scan_results
 
 
 # --- Repo Detail ---
@@ -934,7 +942,29 @@ def settings():
         snapshot_inline_flash=True,
         snapshot_weak=_snapshot_weak(),
         snapshot_qr=_snapshot_qr(models.get_snapshot_state().get("url")),
+        **_hosted_settings_context(),
     )
+
+
+def _hosted_settings_context() -> dict:
+    """What Settings -> Hosted site shows. Reads only local files (and git's
+    origin remote, before it's turned on): no GitHub call on page load."""
+    try:
+        import hosted
+        hs = hosted.get_settings()
+        return {
+            "hosted": hs,
+            "hosted_problem": _hosted_problem(),
+            "hosted_key_status": _hosted_key_status(hs),
+            "hosted_repo_guess": "" if hs.get("on") else hosted.detect_repo(_APP_DIR, session.get("github_user", "")),
+            "hosted_actions_url": hosted.actions_url(hs["repo"]) if hs.get("repo") else "",
+            "hosted_secret_name": hosted.SECRET_NAME,
+        }
+    except Exception:  # noqa: BLE001 - Settings must render regardless
+        logger.exception("hosted: settings card data failed")
+        return {"hosted": {}, "hosted_problem": "The hosted site's settings couldn't be read (see the Debug log).",
+                "hosted_key_status": "", "hosted_repo_guess": "", "hosted_actions_url": "",
+                "hosted_secret_name": "REPODOCTOR_HOSTED"}
 
 
 def _settings_update_anthropic_key() -> None:
@@ -2501,9 +2531,104 @@ def _snapshot_qr(url):
         return None
 
 
-def _snapshot_data(scan: dict) -> dict:
+def _hosted_views(client, scan: dict, owner_login: str) -> dict:
+    """The screens the hosted site adds to the snapshot: Where you left off
+    (the last two weeks of sessions), In flight (the In Flight cache) and a
+    Resume packet for each recently active project. GitHub is read once and
+    shared: a packet reuses its repo's branches and sessions, so only its
+    docs are read per project. A failure in one part leaves that screen
+    empty and is logged; it never stops the publish. Returns the data keys
+    plus "counts" for the build log."""
+    import hosted
+    out: dict = {"left_off": None, "inflight_list": None, "projects": None, "counts": {}}
+    cached = models.get_inflight() or {}
+    if cached:
+        out["inflight_list"] = {"items": cached.get("items") or [],
+                                "failed": cached.get("failed_repos") or [],
+                                "gathered_at": cached.get("gathered_at", "")}
+        out["counts"]["inflight"] = len(cached.get("items") or [])
+    if client is None:
+        hosted.log_event("views_skipped", reason="not_connected")
+        return out
+    all_repos = _yesterday_repos()
+    window = resume.recent_window()
+
+    t0 = time.monotonic()
+    session_list: list[dict] | None = None
+    failed_sessions: list[str] = []
+    try:
+        session_list = sessions.gather_sessions(client, all_repos, window,
+                                                scanned_at=scan.get("scanned_at"), failures=failed_sessions)
+        sessions.attach_recaps(session_list, models.get_session_recaps())
+        out["left_off"] = {"label": window.label, "sessions": session_list, "failed": failed_sessions}
+        out["counts"].update(sessions=len(session_list), sessions_failed=len(failed_sessions))
+    except gh.GitHubAuthError:
+        raise
+    except Exception as e:  # noqa: BLE001 - one screen, never the publish
+        logger.exception("hosted: sessions read failed")
+        hosted.log_event("views_error", part="sessions", error=f"{type(e).__name__}: {str(e)[:200]}")
+        session_list = None
+    sessions_ms = int((time.monotonic() - t0) * 1000)
+
+    t1 = time.monotonic()
+    picked, quiet = hosted.packet_repos(all_repos)
+    items_by: dict[str, list] = {}
+    for i in cached.get("items") or []:
+        items_by.setdefault(f"{i.get('owner')}/{i.get('repo')}", []).append(i)
+    inflight_failed = set(cached.get("failed_repos") or [])
+    sessions_by: dict[str, list] = {}
+    for x in session_list or []:
+        sessions_by.setdefault(f"{x.get('owner')}/{x.get('repo')}", []).append(x)
+    summaries, briefs = models.get_project_summaries(), models.get_briefs()
+    blurbs, groups = models.get_selector_blurbs(), models.get_groups()
+    categories, history = models.get_repo_categories(), models.get_resume_history()
+
+    def one(repo: dict) -> dict:
+        owner, name = repo["owner"], repo["name"]
+        full = f"{owner}/{name}"
+        packet = resume.build_packet(
+            client, repo, summary=summaries.get(name), brief=briefs.get(name),
+            blurb=blurbs.get(full), tracker=models.get_tracker(owner, name),
+            groups=groups, categories=categories, history=history,
+            inflight_items=items_by.get(full, []) if cached else None,
+            inflight_failed=full in inflight_failed,
+            recent_sessions=sessions_by.get(full, []) if session_list is not None else None,
+            recent_label=window.label, sessions_failed=full in failed_sessions,
+        )
+        return {"packet": packet, "markdown": resume.compose_markdown(packet, owner_login),
+                "one_liner": portfolio.one_liner(repo, blurbs, summaries)[0]}
+
+    entries: list[dict | None] = [None] * len(picked)
+    packet_errors = 0
+    if picked:
+        pool = ThreadPoolExecutor(max_workers=min(SCAN_MAX_WORKERS, len(picked)), thread_name_prefix="packet")
+        try:
+            futures = {pool.submit(one, r): n for n, r in enumerate(picked)}
+            for fut in as_completed(futures):
+                try:
+                    entries[futures[fut]] = fut.result()
+                except gh.GitHubAuthError:
+                    raise
+                except Exception as e:  # noqa: BLE001 - one packet, never the publish
+                    packet_errors += 1
+                    logger.warning("hosted: packet for %s failed: %s: %s",
+                                   picked[futures[fut]].get("full_name", "?"), type(e).__name__, str(e)[:200])
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+    done = [e for e in entries if e]
+    out["projects"] = {"items": done, "quiet": quiet, "days": hosted.PACKET_MAX_AGE_DAYS}
+    out["counts"].update(packets=len(done), packet_errors=packet_errors, quiet_projects=quiet)
+    hosted.log_event("views", sessions=len(session_list or []), sessions_failed=len(failed_sessions),
+                     packets=len(done), packet_errors=packet_errors, quiet=quiet,
+                     sessions_ms=sessions_ms, packets_ms=int((time.monotonic() - t1) * 1000))
+    return out
+
+
+def _snapshot_data(scan: dict, built_by: str = "mac") -> dict:
     """Everything the snapshot shows, from the same caches the pages use.
-    One Stats read (widened to cover YTD) serves all four ranges."""
+    One Stats read (widened to cover YTD) serves all four ranges. built_by:
+    "mac" (PUBLISH from Settings / Weekly review) or "github" (the hosted
+    site's scheduled build, hosted_build.py)."""
     import snapshot as snap
     groups = models.get_groups()
     model = models.get_ai_model()
@@ -2536,22 +2661,30 @@ def _snapshot_data(scan: dict) -> dict:
                 "grade": h.get("grade") or "—", "tone": h.get("tone") or "none",
                 "summary": h.get("summary") or "",
                 "html_url": (by_full.get(row["full_name"]) or {}).get("html_url") or "",
-                "pushed_at": row.get("pushed_at") or "", "open_branches": row.get("open_branches") or 0}
+                "pushed_at": row.get("pushed_at") or "", "open_branches": row.get("open_branches") or 0,
+                "full_name": row["full_name"]}
     portfolio_sections = [{"tag": sec["tag"], "rows": [prow(r) for r in sec["repos"]]}
                           for sec in view["sections"] if sec["repos"]]
     if view["untagged"]:
         portfolio_sections.append({"tag": "Untagged", "rows": [prow(r) for r in view["untagged"]]})
 
+    owner = session.get("github_user", "")
+    views = _hosted_views(client, scan, owner)
     built_at = datetime.datetime.now(datetime.timezone.utc)
     return {
         "built_at": built_at.isoformat(),
         "built_label": snap.make_built_label(built_at),
-        "owner": session.get("github_user", ""),
+        "built_by": "github" if built_by == "github" else "mac",
+        "owner": owner,
         "do_next": dn,
         "review": review,
         "review_week_label": rngs["week"].dates_label,
         "ranges": ranges,
         "portfolio": portfolio_sections,
+        "left_off": views["left_off"],
+        "inflight_list": views["inflight_list"],
+        "projects": views["projects"],
+        "view_counts": views["counts"],
         "inflight_gathered_at": (cached or {}).get("gathered_at", ""),
         "activity_fetched_at": (result or {}).get("fetched_at", ""),
     }
@@ -2561,8 +2694,13 @@ def _snapshot_build(scan: dict, passphrase: str, preview: bool = False) -> dict:
     """Render -> encrypt -> shell -> files. Returns {"files", "zip", "bytes"}.
     preview: the Mac's local preview never offers "Remember on this device"
     (it would store the key on the app's own origin)."""
+    return _snapshot_files(_snapshot_data(scan), passphrase, preview=preview)
+
+
+def _snapshot_files(data: dict, passphrase: str, preview: bool = False) -> dict:
+    """The render -> encrypt -> shell -> files half of a build, for data
+    already gathered (the hosted build adds its Status view in between)."""
     import snapshot as snap
-    data = _snapshot_data(scan)
     body = snap.render_body(data)
     payload = snap.encrypt(body, passphrase)
     shell = snap.build_shell(payload, data["built_label"], allow_remember=not preview)
@@ -2794,6 +2932,10 @@ def _snapshot_publish_now(scan: dict, old: tuple | None = None) -> bool:
     tokens = ([old] if old else []) + [(secrets_now["netlify_token"], state.get("account", ""))]
     for note, cat in _snapshot_retire(nf, tokens):
         _snap_flash(note, cat)
+    try:
+        _hosted_after_publish()
+    except Exception:  # noqa: BLE001 - the publish itself succeeded
+        logger.exception("hosted: after-publish step failed")
     return True
 
 
@@ -3156,6 +3298,12 @@ def _snapshot_takedown_locked():
     notes = []
     if queued:
         notes = _snapshot_retire(nf, [(secrets_now["netlify_token"], state.get("account", ""))])
+    # The hosted site publishes to the site just deleted, with the token about
+    # to be forgotten: turn it off too, while the token can still delete the
+    # notes site.
+    import hosted
+    hs = hosted.get_settings()
+    hosted_notes = _hosted_shutdown(hs, secrets_now) if hs else []
     # Whatever is still online and can't be deleted from here stays listed
     # (with where to delete it), even with everything else forgotten.
     left = [p if p.get("manual") else {**p, "manual": "refused"}
@@ -3177,8 +3325,519 @@ def _snapshot_takedown_locked():
     for note, cat in notes:
         if cat == "success":
             _snap_flash(note, cat)
+    if hs:
+        _snap_flash("The hosted site is turned off too: GitHub no longer rebuilds it, and your synced notes are "
+                    "deleted.", "success")
+        for note, cat in hosted_notes:
+            _snap_flash(note, cat)
     return _snapshot_back()
 
+
+# --- Hosted site (GitHub keeps the phone snapshot fresh) --------------------
+#
+# The phone snapshot's Netlify site, rebuilt by GitHub Actions about every two
+# hours (.github/workflows/hosted-site.yml runs hosted_build.py), so it stays
+# current with this Mac switched off. The Mac's part: TURN ON (checks the
+# workflow is on GitHub, makes a tiny second Netlify site for the encrypted
+# notes, shows the ONE setup key to paste into GitHub as the REPODOCTOR_HOSTED
+# secret), RUN NOW, CHECK, VIEW BUILD LOG, SHOW SETUP KEY, TURN OFF, and
+# syncing the notes after a scan or a publish. No new secret is stored: the
+# key is rebuilt from the GitHub token and the snapshot's Netlify token and
+# passphrase each time it's shown; user/hosted.json keeps only links, times
+# and fingerprints. Every step is logged to data/logs/hosted.log.
+
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _hosted_flash(message: str, category: str = "info") -> None:
+    """Hosted-site messages render inside the Settings card (#hosted)."""
+    flash(message, "hosted-" + category)
+
+
+def _hosted_back():
+    return redirect(url_for("settings") + "#hosted")
+
+
+def _hosted_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _hosted_problem() -> str:
+    """Why the hosted site can't be turned on or driven right now, and what
+    to do about it; '' when it can."""
+    creds = _get_credentials()
+    if not creds or not creds.get("github_pat"):
+        return NOT_CONNECTED_REMEDY
+    if _snapshot_secrets is None:
+        if security.snapshot_secrets_exist():
+            return ("The hosted site uses your phone snapshot's Netlify token and passphrase, which are locked "
+                    "because the app restarted. Unlock the phone snapshot above with your app password.")
+        return ("Set up the phone snapshot above first: the hosted site publishes to the same Netlify site, "
+                "with the same link and passphrase.")
+    if not models.get_snapshot_state().get("site_id"):
+        return ("The phone snapshot has no Netlify site right now. Fix that in the Phone snapshot card above "
+                "first: the hosted site publishes to the same site.")
+    return ""
+
+
+def _hosted_key(repo: str = "", state_url: str = "") -> str:
+    """The setup key for the current settings. ValueError when a part is
+    missing (locked, signed out, no site)."""
+    import hosted
+    creds = _get_credentials() or {}
+    secrets_now = _snapshot_secrets or {}
+    snap = models.get_snapshot_state()
+    hs = hosted.get_settings()
+    return hosted.make_setup_key(
+        github_token=creds.get("github_pat") or "", netlify_token=secrets_now.get("netlify_token") or "",
+        passphrase=secrets_now.get("passphrase") or "", site_id=snap.get("site_id") or "",
+        site_url=snap.get("url") or "", state_url=state_url or hs.get("state_url") or "",
+        repo=repo or hs.get("repo") or "")
+
+
+def _hosted_key_fp() -> str:
+    """Fingerprint of the setup key as it would be now ('' when it can't be
+    made). One-way, and the key holds long random tokens, so it can't be
+    guessed back from this."""
+    import hosted
+    try:
+        return hosted.key_fingerprint(_hosted_key())
+    except ValueError:
+        return ""
+
+
+def _hosted_key_status(hs: dict) -> str:
+    """'current', 'changed' (GitHub's copy of the key is out of date: a new
+    passphrase, token or site since it was shown), or '' (off, or locked so
+    it can't be told)."""
+    if not hs.get("on"):
+        return ""
+    fp = _hosted_key_fp()
+    if not fp:
+        return ""
+    return "current" if fp == hs.get("key_fp") else "changed"
+
+
+def _hosted_actions(repo: str):
+    import hosted
+    creds = _get_credentials() or {}
+    return hosted.Actions(hosted.github_session(creds.get("github_pat") or ""), repo)
+
+
+def _hosted_sync_notes(reason: str, force: bool = False) -> tuple[str, str] | None:
+    """Upload this Mac's notes (encrypted) for GitHub's builds, when the
+    hosted site is on, the snapshot is unlocked, and the notes or the key
+    changed since the last upload. Returns (message, category) when the
+    owner should hear about a problem, else None. Never raises."""
+    import hosted
+    import netlify_publish as nf
+    try:
+        hs = hosted.get_settings()
+        secrets_now = _snapshot_secrets
+        if not hs.get("on") or not hs.get("state_site_id") or secrets_now is None:
+            return None
+        t0 = time.monotonic()
+        state = hosted.export_state()
+        digest = hosted.notes_digest(state)
+        key_fp = _hosted_key_fp()
+        if not force and digest == hs.get("notes_digest") and key_fp and key_fp == hs.get("notes_key_fp"):
+            hosted.log_event("notes_sync_skipped", reason=reason, why="unchanged")
+            return None
+        client = nf.NetlifyClient(secrets_now["netlify_token"], log_event=hosted.log_event)
+        got = hosted.publish_notes(client, hs["state_site_id"], secrets_now["passphrase"], state)
+    except nf.NetlifyError as e:
+        hosted.log_event("notes_sync_error", reason=reason, status=e.status, kind=e.kind, error=e.message)
+        hosted.update_settings(notes_error=e.message)
+        if e.kind == "site_gone":
+            return ("Your notes site for the hosted site is gone from Netlify. In Hosted site, enter your app "
+                    "password and TURN ON again: it makes a new one (then paste the new setup key into GitHub).",
+                    "warning")
+        return (f"Your notes couldn't be synced for the hosted site: {e.message}", "warning")
+    except Exception as e:  # noqa: BLE001 - a sync problem must never break a scan or publish
+        logger.exception("hosted: notes sync failed")
+        msg = f"{type(e).__name__}: {str(e)[:200]}"
+        hosted.log_event("notes_sync_error", reason=reason, error=msg)
+        hosted.update_settings(notes_error=msg)
+        return (f"Your notes couldn't be synced for the hosted site ({msg}). Details are in "
+                "data/logs/hosted.log.", "warning")
+    hosted.update_settings(notes_synced_at=_hosted_now(), notes_digest=got["digest"],
+                           notes_key_fp=key_fp or None, notes_bytes=got["bytes"], notes_error=None)
+    hosted.log_event("notes_synced", reason=reason, bytes=got["bytes"], trackers=got["trackers"],
+                     elapsed_ms=int((time.monotonic() - t0) * 1000))
+    return None
+
+
+def _hosted_sync_in_background(reason: str) -> None:
+    """After a scan: sync the notes without making the owner wait."""
+    try:
+        import hosted
+        if not hosted.get_settings().get("on") or _snapshot_secrets is None:
+            return
+    except Exception:  # noqa: BLE001 - never break the caller
+        return
+
+    def run():
+        try:
+            with _snapshot_op_lock:
+                _hosted_sync_notes(reason)
+        except Exception:  # noqa: BLE001
+            logger.exception("hosted: background notes sync failed")
+    threading.Thread(target=run, name="hosted-notes-sync", daemon=True).start()
+
+
+def _hosted_after_publish() -> None:
+    """After the Mac publishes the phone snapshot: sync the notes, and say
+    so if GitHub's copy of the setup key no longer matches."""
+    import hosted
+    hs = hosted.get_settings()
+    if not hs.get("on"):
+        return
+    note = _hosted_sync_notes("publish")
+    if note:
+        _snap_flash(*note)
+    if _hosted_key_status(hs) == "changed":
+        _snap_flash("Your hosted site's setup key changed (new passphrase, token or site). In Hosted site "
+                    "below, SHOW SETUP KEY and replace the REPODOCTOR_HOSTED secret on GitHub, or GitHub's "
+                    "rebuilds will fail.", "warning")
+
+
+def _hosted_page(template: str, **ctx) -> Response:
+    """A page that shows a secret or the private log: never cached, and its
+    address never sent to another site. (same-origin, not no-referrer: with
+    no-referrer the browser posts this page's forms as Origin "null", which
+    the app's cross-site guard rightly refuses.)"""
+    resp = Response(render_template(template, **ctx), content_type="text/html; charset=utf-8")
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "same-origin"
+    return resp
+
+
+def _hosted_key_page(key: str, repo: str, first: bool = False) -> Response:
+    import hosted
+    return _hosted_page("hosted_key.html", setup_key=key, repo=repo, first=first,
+                        secret_name=hosted.SECRET_NAME, new_secret_url=hosted.new_secret_url(repo),
+                        secrets_url=hosted.secrets_page_url(repo), actions_url=hosted.actions_url(repo))
+
+
+def _hosted_password_ok() -> bool:
+    password = request.form.get("password", "")
+    return bool(password) and security.decrypt_credentials(password) is not None
+
+
+@app.route("/hosted/turn-on", methods=["POST"])
+@_require_auth
+def hosted_turn_on():
+    with _snapshot_op_lock:
+        return _hosted_turn_on_locked()
+
+
+def _hosted_turn_on_locked():
+    """Check the workflow is on GitHub, make (or reuse) the notes site, sync
+    the notes, make sure the schedule is on, then show the setup key."""
+    import hosted
+    import netlify_publish as nf
+    problem = _hosted_problem()
+    if problem:
+        _hosted_flash(problem, "error")
+        return _hosted_back()
+    if not _hosted_password_ok():
+        _hosted_flash("Wrong app password. Nothing was changed.", "error")
+        return _hosted_back()
+    typed = request.form.get("repo", "").strip()
+    repo = hosted.parse_repo(typed) if typed else hosted.detect_repo(_APP_DIR, session.get("github_user", ""))
+    if not repo:
+        _hosted_flash("Type the GitHub repo that holds your copy of RepoDoctor, like yourname/repodoctor2. "
+                      "Nothing was changed.", "error")
+        return _hosted_back()
+    secrets_now = _snapshot_secrets
+    actions = _hosted_actions(repo)
+    try:
+        branch = actions.default_branch()
+        wf = actions.workflow()
+    except hosted.HostedError as e:
+        hosted.log_event("turn_on_error", step="github", status=e.status, kind=e.kind)
+        _hosted_flash(f"{e.message} Nothing was changed.", "error")
+        return _hosted_back()
+    hs = hosted.get_settings()
+    client = nf.NetlifyClient(secrets_now["netlify_token"], log_event=hosted.log_event)
+    site, created = None, False
+    try:
+        if hs.get("state_site_id"):
+            try:
+                site = client.get_site(hs["state_site_id"])
+            except nf.NetlifyError as e:
+                if e.status not in (403, 404):
+                    raise
+        if site is None:
+            site, created = client.create_site(), True
+        url = _snapshot_site_url(site)
+        notes = hosted.publish_notes(client, site["site_id"], secrets_now["passphrase"])
+    except nf.NetlifyError as e:
+        hosted.log_event("turn_on_error", step="notes_site", status=e.status, kind=e.kind, error=e.message)
+        tail = ""
+        if created:
+            try:
+                client.delete_site(site["site_id"])
+            except nf.NetlifyError:
+                tail = (" The empty notes site it had just made couldn't be removed; delete it in Netlify: "
+                        f"{site.get('admin_url') or 'app.netlify.com'}")
+        _hosted_flash(f"Couldn't set up the notes site on Netlify: {e.message} Nothing was changed.{tail}",
+                      "error")
+        return _hosted_back()
+    try:
+        key = _hosted_key(repo=repo, state_url=hosted.state_url(url))
+    except ValueError as e:
+        hosted.log_event("turn_on_error", step="key", error=str(e))
+        _hosted_flash(f"Couldn't make the setup key: {e}", "error")
+        return _hosted_back()
+    enable_note = ""
+    if wf.get("state") != "active":
+        try:
+            actions.enable()
+        except hosted.HostedError as e:
+            hosted.log_event("turn_on_warning", step="enable", status=e.status)
+            enable_note = (f"GitHub's schedule for the workflow is off and RepoDoctor couldn't turn it on "
+                           f"({e.message}) Turn it on from the Actions tab: {hosted.actions_url(repo)}")
+    now = _hosted_now()
+    fp = hosted.key_fingerprint(key)
+    hosted.save_settings({
+        "on": True, "repo": repo, "branch": branch, "state_site_id": site["site_id"],
+        "state_url": hosted.state_url(url), "state_admin_url": site.get("admin_url", ""),
+        "turned_on_at": hs.get("turned_on_at") if hs.get("on") else now,
+        "key_fp": fp, "key_shown_at": now,
+        "notes_synced_at": now, "notes_digest": notes["digest"], "notes_key_fp": fp, "notes_bytes": notes["bytes"],
+        "last_check": hs.get("last_check") if hs.get("repo") == repo else None,
+    })
+    hosted.log_event("turn_on", created_notes_site=created, workflow_state=wf.get("state"),
+                     notes_bytes=notes["bytes"], trackers=notes["trackers"], branch=branch)
+    if enable_note:
+        _hosted_flash(enable_note, "warning")
+    return _hosted_key_page(key, repo, first=True)
+
+
+@app.route("/hosted/key", methods=["POST"])
+@_require_auth
+def hosted_key():
+    """SHOW SETUP KEY: the key again (after a new passphrase or token)."""
+    import hosted
+    with _snapshot_op_lock:
+        hs = hosted.get_settings()
+        if not hs.get("on"):
+            _hosted_flash("Turn on the hosted site first.", "error")
+            return _hosted_back()
+        problem = _hosted_problem()
+        if problem:
+            _hosted_flash(problem, "error")
+            return _hosted_back()
+        if not _hosted_password_ok():
+            _hosted_flash("Wrong app password. The setup key wasn't shown.", "error")
+            return _hosted_back()
+        try:
+            key = _hosted_key()
+        except ValueError as e:
+            _hosted_flash(f"Couldn't make the setup key: {e}", "error")
+            return _hosted_back()
+        hosted.update_settings(key_fp=hosted.key_fingerprint(key), key_shown_at=_hosted_now())
+        hosted.log_event("key_shown")
+        # GitHub is about to get this key: the notes must open with it.
+        note = _hosted_sync_notes("key_shown")
+        if note:
+            _hosted_flash(*note)
+        return _hosted_key_page(key, hs["repo"])
+
+
+@app.route("/hosted/run", methods=["POST"])
+@_require_auth
+def hosted_run():
+    """RUN NOW: sync the notes, then ask GitHub to rebuild right away."""
+    import hosted
+    with _snapshot_op_lock:
+        hs = hosted.get_settings()
+        if not hs.get("on"):
+            _hosted_flash("Turn on the hosted site first.", "error")
+            return _hosted_back()
+        problem = _hosted_problem()
+        if problem:
+            _hosted_flash(problem, "error")
+            return _hosted_back()
+        note = _hosted_sync_notes("run_now")
+        if note:
+            _hosted_flash(*note)
+        actions = _hosted_actions(hs["repo"])
+        try:
+            wf = actions.workflow()
+            if wf.get("state") != "active":  # paused by GitHub (60 quiet days) or by hand
+                actions.enable()
+                hosted.log_event("workflow_enabled", was=wf.get("state"))
+            branch = actions.default_branch()
+            actions.dispatch(branch)
+        except hosted.HostedError as e:
+            hosted.log_event("run_now_error", status=e.status, kind=e.kind)
+            _hosted_flash(f"GitHub didn't start the rebuild: {e.message}", "error")
+            return _hosted_back()
+        hosted.update_settings(last_run_requested_at=_hosted_now(), branch=branch)
+        hosted.log_event("run_now", branch=branch)
+        msg = ("GitHub is rebuilding your hosted site. It takes about 3 to 5 minutes; then press CHECK to see "
+               "how it went.")
+        if _hosted_key_status(hs) == "changed":
+            msg += (" Your setup key changed since you put it in GitHub, so this run uses the old one: SHOW "
+                    "SETUP KEY and replace the secret first.")
+        _hosted_flash(msg, "success")
+    return _hosted_back()
+
+
+def _hosted_run_row(run: dict) -> dict:
+    import hosted
+    url = str(run.get("html_url") or "")
+    when = run.get("created_at") or ""
+    trigger = {"schedule": "on schedule", "workflow_dispatch": "by RUN NOW"}.get(run.get("event") or "", "")
+    return {**hosted.describe_run(run), "number": run.get("run_number"), "created_at": when,
+            "trigger": trigger, "url": url if url.startswith("https://github.com/") else ""}
+
+
+@app.route("/hosted/check", methods=["POST"])
+@_require_auth
+def hosted_check():
+    """CHECK: how GitHub's last few rebuilds went (and whether the schedule
+    is still on)."""
+    import hosted
+    hs = hosted.get_settings()
+    if not hs.get("on"):
+        _hosted_flash("Turn on the hosted site first.", "error")
+        return _hosted_back()
+    if not (_get_credentials() or {}).get("github_pat"):
+        _hosted_flash(NOT_CONNECTED_REMEDY, "error")
+        return _hosted_back()
+    actions = _hosted_actions(hs["repo"])
+    try:
+        wf = actions.workflow()
+        runs = actions.runs(5)
+    except hosted.HostedError as e:
+        hosted.log_event("check_error", status=e.status, kind=e.kind)
+        _hosted_flash(f"Couldn't check with GitHub: {e.message}", "error")
+        return _hosted_back()
+    rows = [_hosted_run_row(r) for r in runs[:3]]
+    with _snapshot_op_lock:
+        hosted.update_settings(last_check={"at": _hosted_now(), "runs": rows,
+                                           "workflow_state": wf.get("state", "")})
+    hosted.log_event("check", runs=len(runs), latest=rows[0]["label"] if rows else "none",
+                     workflow_state=wf.get("state", ""))
+    if wf.get("state") and wf["state"] != "active":
+        _hosted_flash("GitHub has paused the automatic rebuilds (it does this after 60 days without activity "
+                      "in the repo, or someone turned them off). RUN NOW turns them back on.", "warning")
+    if not rows:
+        _hosted_flash("GitHub hasn't run the hosted-site workflow yet. Press RUN NOW.", "info")
+    elif rows[0]["tone"] == "good":
+        _hosted_flash(f"The latest rebuild (#{rows[0]['number']}) succeeded: your hosted site is up to date.",
+                      "success")
+    elif rows[0]["tone"] == "busy":
+        _hosted_flash(f"The latest rebuild (#{rows[0]['number']}) is {rows[0]['label'].lower()}. Check again "
+                      "in a minute or two.", "info")
+    else:
+        _hosted_flash(f"The latest rebuild (#{rows[0]['number']}): {rows[0]['label']}. VIEW BUILD LOG shows "
+                      "why, and COPY FOR CLAUDE CODE there copies it for a fix.", "error")
+    return _hosted_back()
+
+
+@app.route("/hosted/log")
+@_require_auth
+def hosted_log():
+    """VIEW BUILD LOG: the latest GitHub run's detailed log, downloaded and
+    decrypted here (on GitHub it's only ciphertext; the repo is public)."""
+    import hosted
+    if request.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+        return Response("Open VIEW BUILD LOG from RepoDoctor's Settings page.", status=403)
+    hs = hosted.get_settings()
+    if not hs.get("on"):
+        _hosted_flash("Turn on the hosted site first.", "error")
+        return _hosted_back()
+    problem = _hosted_problem()
+    if problem:
+        _hosted_flash(problem, "error")
+        return _hosted_back()
+    try:
+        got = _hosted_actions(hs["repo"]).latest_log(_snapshot_secrets["passphrase"])
+    except hosted.HostedError as e:
+        hosted.log_event("log_error", status=e.status, kind=e.kind)
+        _hosted_flash(e.message, "error")
+        return _hosted_back()
+    run_id = got.get("run_id")
+    run_url = (f"https://github.com/{hs['repo']}/actions/runs/{run_id}"
+               if isinstance(run_id, int) and not isinstance(run_id, bool) else hosted.actions_url(hs["repo"]))
+    hosted.log_event("log_viewed", chars=len(got["text"]))
+    return _hosted_page("hosted_log.html", log_text=got["text"], created_at=got.get("created_at") or "",
+                        run_url=run_url)
+
+
+def _hosted_shutdown(hs: dict, secrets_now: dict | None) -> list[tuple[str, str]]:
+    """Pause GitHub's schedule, delete the notes site, forget the hosted
+    settings. Every part is best effort; returns (message, category) notes
+    for whatever the owner has to finish by hand."""
+    import hosted
+    import netlify_publish as nf
+    notes = []
+    repo = hs.get("repo") or ""
+    if repo:
+        if (_get_credentials() or {}).get("github_pat"):
+            try:
+                _hosted_actions(repo).disable()
+            except hosted.HostedError as e:
+                hosted.log_event("turn_off_warning", step="disable", status=e.status)
+                if e.status != 404:  # 404: the workflow isn't on GitHub at all, nothing runs
+                    notes.append((f"GitHub's schedule couldn't be paused from here ({e.message}) Turn it off "
+                                  f"on the Actions tab: {hosted.actions_url(repo)}", "warning"))
+        else:
+            notes.append(("Not connected to GitHub, so GitHub's schedule wasn't paused. Turn it off on the "
+                          f"Actions tab: {hosted.actions_url(repo)}", "warning"))
+    if hs.get("state_site_id"):
+        admin = hs.get("state_admin_url") or "app.netlify.com"
+        if secrets_now:
+            try:
+                nf.NetlifyClient(secrets_now["netlify_token"], log_event=hosted.log_event).delete_site(
+                    hs["state_site_id"])
+            except nf.NetlifyError as e:
+                hosted.log_event("turn_off_warning", step="notes_site", status=e.status, kind=e.kind)
+                if e.status != 404:
+                    notes.append((f"Your notes site couldn't be deleted ({e.message}) Delete it in Netlify: "
+                                  f"{admin}", "warning"))
+        else:
+            notes.append((f"Your notes site couldn't be deleted from here. Delete it in Netlify: {admin}",
+                          "warning"))
+    hosted.clear_settings()
+    hosted.log_event("turn_off", repo_known=bool(repo), left=len(notes))
+    if repo:
+        notes.append((f"Last step: delete the {hosted.SECRET_NAME} secret on GitHub (it holds your tokens): "
+                      f"{hosted.secrets_page_url(repo)}", "warning"))
+    return notes
+
+
+@app.route("/hosted/turn-off", methods=["POST"])
+@_require_auth
+def hosted_turn_off():
+    """TURN OFF: GitHub stops rebuilding; the phone snapshot itself stays."""
+    import hosted
+    if not _reset_token_ok():
+        logger.warning("Rejected hosted turn-off without a valid token")
+        _hosted_flash("That TURN OFF button came from a page opened before the app restarted, so nothing was "
+                      "changed. Press TURN OFF again.", "error")
+        return _hosted_back()
+    with _snapshot_op_lock:
+        hs = hosted.get_settings()
+        if not hs:
+            _hosted_flash("The hosted site is already off.", "info")
+            return _hosted_back()
+        secrets_now = _snapshot_secrets
+        if hs.get("state_site_id") and secrets_now is None and security.snapshot_secrets_exist():
+            _hosted_flash("Unlock the phone snapshot above first, so RepoDoctor can delete your notes site too.",
+                          "error")
+            return _hosted_back()
+        notes = _hosted_shutdown(hs, secrets_now)
+        _hosted_flash("Hosted site turned off: GitHub no longer rebuilds it, and your synced notes are deleted. "
+                      "Your phone link still shows the last copy (PUBLISH NOW updates it from this Mac).",
+                      "success")
+        for note, cat in notes:
+            _hosted_flash(note, cat)
+    return _hosted_back()
 
 
 # --- In Flight: every unmerged branch / open PR across repos -----------------
@@ -3252,6 +3911,21 @@ def inflight_refresh():
     if not client:
         flash(NOT_CONNECTED_REMEDY, "error")
         return redirect(_safe_next() or url_for("inflight_view"))
+    data = _refresh_inflight(client)
+    counts = inflight.summarize_counts(data["items"])
+    msg = (f"In flight refreshed: {counts['total']} unmerged branch"
+           f"{'es' if counts['total'] != 1 else ''} across {counts['repos']} repo"
+           f"{'s' if counts['repos'] != 1 else ''}.")
+    if data["failed_repos"]:
+        msg += f" Couldn't read {len(data['failed_repos'])} repo(s): {', '.join(data['failed_repos'][:5])}."
+    flash(msg, "success" if not data["failed_repos"] else "error")
+    return redirect(_safe_next() or url_for("inflight_view"))
+
+
+def _refresh_inflight(client) -> dict:
+    """Re-read every unmerged branch and open PR and save it as the In
+    Flight cache (Do next, Weekly review and health grades read it). Shared
+    by REFRESH and the hosted site's GitHub build."""
     t0 = time.monotonic()
     # Always gather the whole portfolio so the cache is complete; the view
     # scopes to the active group afterwards.
@@ -3267,13 +3941,7 @@ def inflight_refresh():
         repos_checked=data["repos_checked"], repos_skipped=data["repos_skipped"],
         failed=data["failed_repos"], elapsed_ms=int((time.monotonic() - t0) * 1000),
     )
-    msg = (f"In flight refreshed: {counts['total']} unmerged branch"
-           f"{'es' if counts['total'] != 1 else ''} across {counts['repos']} repo"
-           f"{'s' if counts['repos'] != 1 else ''}.")
-    if data["failed_repos"]:
-        msg += f" Couldn't read {len(data['failed_repos'])} repo(s): {', '.join(data['failed_repos'][:5])}."
-    flash(msg, "success" if not data["failed_repos"] else "error")
-    return redirect(_safe_next() or url_for("inflight_view"))
+    return data
 
 
 @app.route("/inflight/export.md")

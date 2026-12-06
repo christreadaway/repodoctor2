@@ -55,7 +55,18 @@
   color: var(--sn-text); border: 1px solid var(--sn-border-2); border-radius: 5px; background: var(--sn-panel);
 }
 .sn-nav a:hover { color: var(--sn-green); border-color: var(--sn-green-2); text-decoration: none; }
-@media (max-width: 359px) { .sn-nav { gap: 4px; } .sn-nav a { padding: 4px 4px; font-size: 11px; letter-spacing: 0; } }
+.sn .sn-nav a[aria-current="page"] { color: var(--sn-bg); background: var(--sn-green); border-color: var(--sn-green); }
+/* Seven tabs: on a phone the row scrolls sideways (the shell keeps the
+   current tab in view) and fades at the right edge to say there's more.
+   overflow sits on the nav itself, never an ancestor, so sticky still works. */
+@media (max-width: 899px) {
+  .sn-nav { overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch;
+            -webkit-mask-image: linear-gradient(90deg, #000 85%, transparent);
+            mask-image: linear-gradient(90deg, #000 85%, transparent); }
+  .sn-nav::-webkit-scrollbar { display: none; }
+  .sn-nav a { flex: 0 0 auto; padding: 4px 11px; }
+  .sn-nav a:last-child { margin-right: 28px; }
+}
 
 /* Sections */
 /* scroll-margin clears the sticky nav (8 + 44 + 8 + 2 borders = 62px) with
@@ -188,6 +199,32 @@
 .sn-pf-detail p + p { margin-top: 4px; }
 .sn-pf-detail .sn-actions { margin-top: 10px; }
 .sn-health-word { color: var(--sn-green-fg); font-weight: 700; margin-right: 4px; }
+
+/* Left off / In flight / packets */
+.sn-tier-planned { border-left-color: var(--sn-green-bd); }
+.sn-tier-aged    { border-left-color: var(--sn-amber-bd); }
+.sn-chip-aged    { background: var(--sn-amber-bg); color: var(--sn-amber-fg); border-color: var(--sn-amber-bd); }
+.sn-lead { color: var(--sn-text); font-weight: 700; }
+.sn-sub.is-stale { color: var(--sn-amber-fg); }
+.sn-pj { list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.sn .sn-pj-link {
+  display: flex; flex-direction: column; gap: 2px; min-height: 48px; padding: 9px 12px;
+  color: var(--sn-text); background: var(--sn-card); border: 1px solid var(--sn-border); border-radius: 5px;
+}
+.sn .sn-pj-link:hover { border-color: var(--sn-green-2); text-decoration: none; }
+.sn-back { margin: 0 0 6px; }
+.sn .sn-back a { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; font-size: 13px; font-weight: 700; }
+.sn-packet .sn-head h2 { text-transform: none; letter-spacing: 0; }
+.sn-facts { margin: 0 0 4px; }
+.sn-steps { padding-left: 2.2em; }
+.sn-steps li + li { margin-top: 4px; }
+.sn-docbox { margin-top: 14px; }
+.sn-doc {
+  margin: 0; padding: 10px 13px 13px; max-height: 70vh; overflow: auto;
+  font: inherit; font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere;
+  color: var(--sn-text); border-top: 1px solid var(--sn-border);
+}
+.sn .sn-foot a { display: inline-flex; align-items: center; min-height: 44px; margin-left: 6px; }
 
 /* Footer */
 .sn-foot { margin-top: 34px; padding-top: 14px; border-top: 1px solid var(--sn-border); color: var(--sn-dim); font-size: 12px; text-align: center; }

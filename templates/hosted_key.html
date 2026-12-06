@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}RepoDoctor — Hosted site setup key{% endblock %}
+{% block content %}
+{# The setup key: ONE secret for GitHub. Shown only after the app password,
+   never cached (Cache-Control: no-store), never logged. #}
+<div class="page-header">
+    <div class="page-header-title">
+        <h1>{{ 'Hosted site: one last step' if first else 'Hosted site setup key' }}</h1>
+    </div>
+</div>
+
+<div class="settings-grid">
+<div class="settings-card settings-card-wide hosted-key-card">
+    <p>{% if first %}RepoDoctor checked GitHub and synced your notes. Now give GitHub this key so it can rebuild your
+        phone copy without your Mac.{% else %}This is your current setup key. Replace the
+        <strong>{{ secret_name }}</strong> secret on GitHub with it.{% endif %}</p>
+
+    <ol class="snapshot-steps hosted-steps">
+        <li>Click <strong>COPY KEY</strong>.
+            <div class="mt-sm">
+                <button type="button" class="btn btn-primary" id="hosted-copy-key">COPY KEY</button>
+                <input type="hidden" id="hosted-key" value="{{ setup_key }}">
+            </div>
+        </li>
+        <li>{% if first %}Open <a href="{{ new_secret_url }}" target="_blank" rel="noopener noreferrer"><strong>GitHub's new secret page</strong></a>
+            (it opens in a new tab).{% else %}Open <a href="{{ secrets_url }}" target="_blank" rel="noopener noreferrer"><strong>{{ repo }}'s Actions secrets</strong></a>
+            (new tab) and click the pencil next to <strong>{{ secret_name }}</strong>. If it isn't listed, use
+            <a href="{{ new_secret_url }}" target="_blank" rel="noopener noreferrer">New repository secret</a>.{% endif %}</li>
+        <li>Name: <code>{{ secret_name }}</code>
+            <button type="button" class="btn btn-secondary btn-sm" id="hosted-copy-name">COPY NAME</button><br>
+            Secret: paste the key. Then click <strong>{{ 'Add secret' if first else 'Update secret' }}</strong>.</li>
+        <li>Come back here and click <strong>RUN NOW</strong>. The first rebuild takes about 3 to 5 minutes; then press
+            CHECK in Settings &rarr; Hosted site.
+            <form method="POST" action="{{ url_for('hosted_run') }}" class="mt-sm">
+                <button type="submit" class="btn btn-primary" data-loading-text="STARTING…">RUN NOW</button>
+            </form>
+        </li>
+    </ol>
+
+    <details class="mt-sm">
+        <summary class="text-secondary">Show the key</summary>
+        <textarea class="debug-log hosted-key-text" rows="4" readonly spellcheck="false" aria-label="Setup key">{{ setup_key }}</textarea>
+    </details>
+
+    <p class="text-secondary mt-sm">The key holds your GitHub token, Netlify token and snapshot passphrase, so treat it like
+        a password: paste it only into GitHub. GitHub stores secrets encrypted and never shows them in logs. If you change
+        the snapshot passphrase or a token later, Settings tells you to come back for a new key.</p>
+    <p class="mt-sm"><a href="{{ url_for('settings') }}#hosted">&larr; Back to Settings</a></p>
+</div>
+</div>
+<script>
+(function () {
+  var key = document.getElementById("hosted-key");
+  var b1 = document.getElementById("hosted-copy-key"), b2 = document.getElementById("hosted-copy-name");
+  if (b1 && key) b1.addEventListener("click", function () { copyToClipboard(key.value, b1); });
+  if (b2) b2.addEventListener("click", function () { copyToClipboard("{{ secret_name }}", b2); });
+})();
+</script>
+{% endblock %}
