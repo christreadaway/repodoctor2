@@ -344,6 +344,7 @@
     {% endfor %}
   </ul>
   {% endif %}
+  {% if pj.more %}<p class="sn-foot-note">{{ pj.more|plural('more recently active project') }} {{ "isn't" if pj.more == 1 else "aren't" }} shown here (packets cover the {{ pj.limit or pj['items']|length }} most recently pushed); {{ 'it is' if pj.more == 1 else 'they are' }} on Portfolio.</p>{% endif %}
   {% if pj.quiet %}<p class="sn-foot-note">{{ pj.quiet|plural('quieter project') }} (no push in {{ pj.days }} days) {{ 'is' if pj.quiet == 1 else 'are' }} on Portfolio.</p>{% endif %}
 </section>
 

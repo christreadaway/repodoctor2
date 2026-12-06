@@ -52,6 +52,10 @@ logger = logging.getLogger(__name__)
 SECRET_NAME = "REPODOCTOR_HOSTED"
 KEY_PREFIX = "rdh1."
 WORKFLOW_FILE = "hosted-site.yml"
+# The GitHub Environment the workflow's job runs in. RepoDoctor creates it
+# limited to the default branch, and the setup key is stored as ITS secret,
+# so only workflow runs from main can read the key (a pushed branch can't).
+ENVIRONMENT = "hosted-site"
 ARTIFACT_NAME = "hosted-log"
 STATE_FILE = "state.bin"
 LOG_FILE = "log.bin"
@@ -416,6 +420,41 @@ def new_secret_url(repo: str) -> str:
     return secrets_page_url(repo) + "/new"
 
 
+def environment_url(repo: str, env_id) -> str:
+    """The hosted-site environment's settings page (where its secret goes);
+    the repo's environment list when the id isn't known."""
+    base = f"https://github.com/{parse_repo(repo)}/settings/environments"
+    if isinstance(env_id, int) and not isinstance(env_id, bool) and env_id > 0:
+        return f"{base}/{env_id}/edit"
+    return base
+
+
+def _ts(value) -> datetime.datetime | None:
+    try:
+        t = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+
+
+# A key counts as in GitHub when the secret was saved after the key was
+# shown, give or take this much clock difference between the Mac and GitHub.
+CLOCK_SLACK = datetime.timedelta(seconds=60)
+
+
+def secret_state(secret: dict | None, key_changed_at: str) -> str:
+    """'ok', 'missing' (GitHub has no setup key), 'stale' (it was saved
+    before the current key was first shown), or 'unknown'."""
+    if secret is None:
+        return "unknown"
+    if not secret.get("scope"):
+        return "missing"
+    saved, changed = _ts(secret.get("updated_at")), _ts(key_changed_at)
+    if saved and changed and saved < changed - CLOCK_SLACK:
+        return "stale"
+    return "ok"
+
+
 def actions_url(repo: str) -> str:
     return f"https://github.com/{parse_repo(repo)}/actions/workflows/{WORKFLOW_FILE}"
 
@@ -444,7 +483,10 @@ def fetch_state(url: str, passphrase: str, session=None) -> dict:
     if resp.status_code != 200:
         raise HostedError(f"Couldn't download your synced notes (HTTP {resp.status_code}).",
                           status=resp.status_code, kind="http")
-    blob = _read_capped(resp)
+    try:
+        blob = _read_capped(resp)
+    except requests.RequestException as e:  # the connection dropped mid-download
+        raise HostedError(f"Couldn't download your synced notes ({type(e).__name__}).", kind="network") from e
     try:
         return open_state(blob, passphrase)
     except ValueError as e:
@@ -476,16 +518,19 @@ def _pushed(repo: dict) -> datetime.datetime | None:
 
 
 def packet_repos(repos: list[dict], now: datetime.datetime | None = None,
-                 limit: int = PACKET_LIMIT, max_age_days: int = PACKET_MAX_AGE_DAYS) -> tuple[list[dict], int]:
-    """(repos to build a packet for, newest push first; how many quieter
-    ones were left out). Archived repos and failed scan rows never count."""
+                 limit: int = PACKET_LIMIT,
+                 max_age_days: int = PACKET_MAX_AGE_DAYS) -> tuple[list[dict], int, int]:
+    """(repos to build a packet for, newest push first; how many were left
+    out for being quiet, i.e. no push in max_age_days; how many recent ones
+    were left out by the limit). Archived repos and failed scan rows never
+    count."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     cutoff = now - datetime.timedelta(days=max_age_days)
     live = [r for r in repos if isinstance(r, dict) and not r.get("archived") and not r.get("error")]
     recent = [r for r in live if (_pushed(r) or cutoff) > cutoff]
     recent.sort(key=lambda r: _pushed(r) or cutoff, reverse=True)
     picked = recent[:limit]
-    return picked, len(live) - len(picked)
+    return picked, len(live) - len(recent), len(recent) - len(picked)
 
 
 # ----------------------------------------------------------------------
@@ -567,6 +612,45 @@ class Actions:
         self._call("POST", f"/actions/workflows/{WORKFLOW_FILE}/dispatches", action="start the workflow",
                    ok=(204, 200), json={"ref": ref})
 
+    def ensure_environment(self, branch: str) -> dict:
+        """Create (or update) the hosted-site environment so only `branch`
+        (the default branch) can deploy from it, i.e. read its secret.
+        Returns {"id"}. HostedError when GitHub refuses (then the caller
+        falls back to a repository secret)."""
+        data = self._call("PUT", f"/environments/{ENVIRONMENT}", action="set up the hosted-site environment",
+                          json={"deployment_branch_policy": {"protected_branches": False,
+                                                             "custom_branch_policies": True}}).json() or {}
+        have = self._call("GET", f"/environments/{ENVIRONMENT}/deployment-branch-policies",
+                          action="read the environment's branch rule", params={"per_page": 100}).json() or {}
+        names = {p.get("name") for p in have.get("branch_policies") or [] if isinstance(p, dict)}
+        if branch not in names:
+            self._call("POST", f"/environments/{ENVIRONMENT}/deployment-branch-policies",
+                       action="limit the environment to your main branch", ok=(200, 201, 303),
+                       json={"name": branch, "type": "branch"})
+        env_id = data.get("id")
+        return {"id": env_id if isinstance(env_id, int) and not isinstance(env_id, bool) else None}
+
+    def secret_info(self) -> dict:
+        """Where GitHub holds REPODOCTOR_HOSTED and when it was last saved:
+        {"scope": "environment" | "repo" | "", "updated_at"}. Never its value
+        (GitHub doesn't give it out)."""
+        for scope, path in (("environment", f"/environments/{ENVIRONMENT}/secrets/{SECRET_NAME}"),
+                            ("repo", f"/actions/secrets/{SECRET_NAME}")):
+            resp = self._call("GET", path, action="look up the setup key secret", ok=(200, 404))
+            if resp.status_code == 200:
+                data = resp.json() or {}
+                return {"scope": scope, "updated_at": str(data.get("updated_at") or "")}
+        return {"scope": "", "updated_at": ""}
+
+    def run_artifact(self, run_id) -> dict | None:
+        """The run's sealed build log artifact, or None (the run stopped
+        before writing one, or it expired)."""
+        data = self._call("GET", f"/actions/runs/{int(run_id)}/artifacts", action="list the build logs",
+                          params={"name": ARTIFACT_NAME}).json() or {}
+        arts = [a for a in data.get("artifacts") or []
+                if isinstance(a, dict) and a.get("name", ARTIFACT_NAME) == ARTIFACT_NAME]
+        return arts[0] if arts else None
+
     def runs(self, n: int = 5) -> list[dict]:
         data = self._call("GET", f"/actions/workflows/{WORKFLOW_FILE}/runs",
                           action="read the workflow runs", params={"per_page": max(1, min(n, 20))}).json()
@@ -577,17 +661,29 @@ class Actions:
         return out
 
     def latest_log(self, passphrase: str) -> dict:
-        """The newest run's build log, decrypted: {"text", "run_id",
-        "created_at"}. HostedError when there is none or it won't open."""
-        data = self._call("GET", "/actions/artifacts", action="list the build logs",
-                          params={"name": ARTIFACT_NAME, "per_page": 10}).json()
-        arts = [a for a in (data or {}).get("artifacts") or []
-                if isinstance(a, dict) and not a.get("expired") and a.get("archive_download_url")]
-        if not arts:
-            raise HostedError("There's no build log yet (GitHub keeps them for 7 days). Press RUN NOW, wait "
-                              "about five minutes, then try again.", kind="no_log")
-        arts.sort(key=lambda a: str(a.get("created_at") or ""), reverse=True)
-        art = arts[0]
+        """The build log of the newest FINISHED run, decrypted: {"text",
+        "run_id", "run_number", "created_at", "run_url"}. Always that run's
+        own log, never an older run's. HostedError (plain message) when
+        there's no finished run, or that run left no log (it stopped before
+        writing one: usually a missing or damaged setup key), or it won't
+        open."""
+        finished = [r for r in self.runs(10) if r.get("status") == "completed" and r.get("id")]
+        if not finished:
+            raise HostedError("GitHub hasn't finished a rebuild yet. Press RUN NOW, wait about five minutes, "
+                              "then try again.", kind="no_run")
+        run = finished[0]
+        num = run.get("run_number")
+        run_url = str(run.get("html_url") or "")
+        run_url = run_url if run_url.startswith("https://github.com/") else ""
+        art = self.run_artifact(run["id"])
+        if not art or art.get("expired") or not art.get("archive_download_url"):
+            where = f" Its public log on GitHub says why (it never holds your secrets): {run_url}" if run_url else ""
+            if art and art.get("expired"):
+                raise HostedError(f"The build log of the latest rebuild (#{num}) has expired (GitHub keeps them "
+                                  "7 days). Press RUN NOW for a fresh one.", kind="expired")
+            raise HostedError(f"The latest rebuild (#{num}) stopped before writing a build log. That usually "
+                              f"means GitHub doesn't have the {SECRET_NAME} secret, or it's cut off or "
+                              f"damaged: SHOW SETUP KEY and paste it again.{where}", kind="no_log")
         if int(art.get("size_in_bytes") or 0) > MAX_DOWNLOAD_BYTES:
             raise HostedError("The build log is larger than RepoDoctor allows.", kind="too_large")
         url = str(art["archive_download_url"])
@@ -599,7 +695,10 @@ class Actions:
             raise HostedError(f"Couldn't download the build log ({type(e).__name__}).", kind="network") from e
         if resp.status_code != 200:
             raise self._error(resp, "download the build log")
-        blob = _read_capped(resp)
+        try:
+            blob = _read_capped(resp)
+        except requests.RequestException as e:
+            raise HostedError(f"Couldn't download the build log ({type(e).__name__}).", kind="network") from e
         try:
             with zipfile.ZipFile(io.BytesIO(blob)) as zf:
                 sealed = zf.read(LOG_FILE)
@@ -611,8 +710,8 @@ class Actions:
             raise HostedError("The build log didn't open with your current passphrase (it was written with an "
                               "older one). Copy the new setup key into GitHub and run it again.",
                               kind="passphrase") from e
-        run = art.get("workflow_run") if isinstance(art.get("workflow_run"), dict) else {}
-        return {"text": text, "run_id": run.get("id"), "created_at": art.get("created_at") or ""}
+        return {"text": text, "run_id": run.get("id"), "run_number": num, "run_url": run_url,
+                "created_at": run.get("created_at") or art.get("created_at") or ""}
 
 
 def describe_run(run: dict | None) -> dict:

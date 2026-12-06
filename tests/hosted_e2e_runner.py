@@ -8,7 +8,8 @@ Environment:
                       fakes write call records
   E2E_STATE_FILE      sealed notes to serve at the setup key's state URL
                       (absent = the notes site answers 404)
-  E2E_MODE            "", "auth_fail", "site_gone", "crash_scan"
+  E2E_MODE            "", "auth_fail", "github_down", "site_gone", "crash_scan",
+                      "notes_drop" (the notes download breaks mid-read)
 """
 
 import datetime
@@ -56,6 +57,10 @@ class FakeGitHub:
 
     def verify_token(self):
         if MODE == "auth_fail":
+            self.last_verify_status = 401
+            return None
+        if MODE == "github_down":
+            self.last_verify_status = 503
             return None
         return {"login": "octo", "_scopes": "repo, read:org"}
 
@@ -143,6 +148,10 @@ class FakeResp:
         self._body = body
 
     def iter_content(self, n):
+        if MODE == "notes_drop":
+            import requests
+            yield self._body[:10]
+            raise requests.exceptions.ChunkedEncodingError("connection broken mid-download")
         for i in range(0, len(self._body), n):
             yield self._body[i:i + n]
 

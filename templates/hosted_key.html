@@ -22,6 +22,15 @@
                 <input type="hidden" id="hosted-key" value="{{ setup_key }}">
             </div>
         </li>
+        {% if in_env %}
+        <li>Open <a href="{{ env_url }}" target="_blank" rel="noopener noreferrer"><strong>your {{ env_name }} environment on GitHub</strong></a>
+            (it opens in a new tab; RepoDoctor made it so only your main branch can read the key). Scroll to
+            <strong>Environment secrets</strong> and click <strong>Add environment secret</strong>{% if not first %}, or the
+            pencil next to <strong>{{ secret_name }}</strong> if it's already there{% endif %}.</li>
+        <li>Name: <code>{{ secret_name }}</code>
+            <button type="button" class="btn btn-secondary btn-sm" id="hosted-copy-name">COPY NAME</button><br>
+            Value: paste the key. Then click <strong>Add secret</strong> (or <strong>Update secret</strong>).</li>
+        {% else %}
         <li>{% if first %}Open <a href="{{ new_secret_url }}" target="_blank" rel="noopener noreferrer"><strong>GitHub's new secret page</strong></a>
             (it opens in a new tab).{% else %}Open <a href="{{ secrets_url }}" target="_blank" rel="noopener noreferrer"><strong>{{ repo }}'s Actions secrets</strong></a>
             (new tab) and click the pencil next to <strong>{{ secret_name }}</strong>. If it isn't listed, use
@@ -29,8 +38,9 @@
         <li>Name: <code>{{ secret_name }}</code>
             <button type="button" class="btn btn-secondary btn-sm" id="hosted-copy-name">COPY NAME</button><br>
             Secret: paste the key. Then click <strong>{{ 'Add secret' if first else 'Update secret' }}</strong>.</li>
-        <li>Come back here and click <strong>RUN NOW</strong>. The first rebuild takes about 3 to 5 minutes; then press
-            CHECK in Settings &rarr; Hosted site.
+        {% endif %}
+        <li>Come back here and click <strong>RUN NOW</strong>. It first checks GitHub has the key. The rebuild takes about
+            3 to 5 minutes; then press CHECK in Settings &rarr; Hosted site.
             <form method="POST" action="{{ url_for('hosted_run') }}" class="mt-sm">
                 <button type="submit" class="btn btn-primary" data-loading-text="STARTING…">RUN NOW</button>
             </form>

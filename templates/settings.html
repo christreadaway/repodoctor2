@@ -319,7 +319,22 @@
             <div class="cred-item"><span class="{{ 'status-ok' if hs.notes_synced_at and not hs.notes_error else 'status-warn' }}">{{ '&#10003;'|safe if hs.notes_synced_at and not hs.notes_error else '&#9888;'|safe }}</span>
                 <span>{% if hs.notes_synced_at %}Notes synced {{ hs.notes_synced_at|central_time }}{% if hs.notes_bytes %} ({{ [1, (hs.notes_bytes / 1024)|round|int]|max }} KB, encrypted){% endif %}.{% else %}Notes not synced yet.{% endif %}
                     <span class="text-secondary">They sync after each scan and publish, and on RUN NOW.</span>{% if hs.notes_error %} Last sync failed: {{ hs.notes_error }}{% endif %}</span></div>
-            {% if hosted_key_status == 'changed' %}
+            {% if hs.paused_for_key %}
+            <div class="cred-item"><span class="status-warn">&#9888;</span>
+                <span>GitHub's rebuilds are paused: your passphrase or site changed, and GitHub still has the old setup key. Open <strong>Show the setup key again</strong> below, replace the {{ hosted_secret_name }} secret on GitHub, then RUN NOW.</span></div>
+            {% endif %}
+            {% set sec = hosted_secret or {} %}
+            {% if sec.state == 'missing' %}
+            <div class="cred-item"><span class="status-warn">&#9888;</span>
+                <span>GitHub doesn't have your setup key yet (checked {{ sec.checked_at|central_time }}). Open <strong>Show the setup key again</strong> below and add it as {{ hosted_secret_name }}.</span></div>
+            {% elif sec.state == 'stale' %}
+            <div class="cred-item"><span class="status-warn">&#9888;</span>
+                <span>GitHub has an older setup key (saved {{ sec.updated_at|central_time }}). Open <strong>Show the setup key again</strong> below and replace the {{ hosted_secret_name }} secret.</span></div>
+            {% elif sec.state == 'ok' and hosted_key_status != 'changed' and not hs.paused_for_key %}
+            <div class="cred-item"><span class="status-ok">&#10003;</span>
+                <span>GitHub has your setup key{% if sec.updated_at %} (saved {{ sec.updated_at|central_time }}){% endif %}{% if sec.scope == 'environment' %}, readable only by runs from your main branch{% elif sec.scope == 'repo' %}, as a repository secret{% endif %}.</span></div>
+            {% endif %}
+            {% if hosted_key_status == 'changed' and not hs.paused_for_key %}
             <div class="cred-item"><span class="status-warn">&#9888;</span>
                 <span>Your setup key changed since you put it in GitHub (new passphrase, token or site), so GitHub's rebuilds will fail. Open <strong>Show the setup key again</strong> below and replace the {{ hosted_secret_name }} secret.</span></div>
             {% endif %}

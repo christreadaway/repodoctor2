@@ -14,7 +14,7 @@
 </div>
 <div class="settings-grid">
 <div class="settings-card settings-card-wide">
-    <p class="text-secondary">From the latest GitHub rebuild{% if created_at %} ({{ created_at|central_time }}){% endif %}. Something wrong? Click
+    <p class="text-secondary">From GitHub's latest finished rebuild{% if run_number %} (#{{ run_number }}{% if created_at %}, {{ created_at|central_time }}{% endif %}){% elif created_at %} ({{ created_at|central_time }}){% endif %}. Something wrong? Click
         COPY FOR CLAUDE CODE and paste it into a Claude Code session on RepoDoctor. It has no tokens or passphrase in it.</p>
     <textarea id="hosted-log-text" class="debug-log" rows="28" readonly spellcheck="false">{{ log_text or '(the log is empty)' }}</textarea>
     <p class="mt-sm"><a href="{{ url_for('settings') }}#hosted">&larr; Back to Settings</a></p>

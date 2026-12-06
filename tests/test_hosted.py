@@ -230,12 +230,13 @@ class TestPacketRepos(unittest.TestCase):
             return {"name": name, "pushed_at": (now - datetime.timedelta(days=days)).isoformat(), **kw}
         repos = [r("old", 90), r("new", 1), r("mid", 10), r("arch", 0, archived=True),
                  r("err", 0, error="boom"), {"name": "nodate"}, "junk"]
-        picked, quiet = hosted.packet_repos(repos, now=now)
+        picked, quiet, more = hosted.packet_repos(repos, now=now)
         self.assertEqual([x["name"] for x in picked], ["new", "mid"])
-        self.assertEqual(quiet, 2)  # old + nodate (archived / failed rows never count)
-        picked, quiet = hosted.packet_repos(repos, now=now, limit=1)
+        self.assertEqual((quiet, more), (2, 0))  # old + nodate (archived / failed rows never count)
+        # A recent repo cut by the limit is not "quiet": it's counted apart.
+        picked, quiet, more = hosted.packet_repos(repos, now=now, limit=1)
         self.assertEqual([x["name"] for x in picked], ["new"])
-        self.assertEqual(quiet, 3)
+        self.assertEqual((quiet, more), (2, 1))
 
 
 # ----------------------------------------------------------------------
@@ -311,31 +312,102 @@ class TestActions(unittest.TestCase):
         self.assertEqual(hosted.describe_run({"status": "completed", "conclusion": "failure"})["tone"], "bad")
         self.assertEqual(hosted.describe_run({"status": "completed", "conclusion": "cancelled"})["tone"], "warn")
 
-    def test_latest_log_round_trip_and_errors(self):
+    def test_latest_log_is_the_newest_finished_runs_own_log(self):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as zf:
             zf.writestr("log.bin", hosted.seal(b"build log ZEBRA", PASS))
-        art = {"archive_download_url": "https://api.github.com/repos/octo/r/actions/artifacts/1/zip",
-               "created_at": "2026-12-06T10:00:00Z", "expired": False, "size_in_bytes": 100,
-               "workflow_run": {"id": 77}}
-        old = {**art, "created_at": "2026-12-01T10:00:00Z", "archive_download_url": art["archive_download_url"] + "x"}
-        s = FakeSession({("GET", "/actions/artifacts"): JsonResp(200, {"artifacts": [old, art]}),
-                         ("GET", "/artifacts/1/zip"): JsonResp(200, None, buf.getvalue())})
-        got = hosted.Actions(s, "octo/r").latest_log(PASS)
+        art = {"name": "hosted-log", "archive_download_url": "https://api.github.com/repos/octo/r/actions/"
+                                                             "artifacts/1/zip",
+               "expired": False, "size_in_bytes": 100}
+        running = {"id": 9, "run_number": 9, "status": "in_progress"}
+        done = {"id": 8, "run_number": 8, "status": "completed", "conclusion": "failure",
+                "created_at": "2026-12-06T10:00:00Z", "html_url": "https://github.com/octo/r/actions/runs/8"}
+        routes = {("GET", "/runs"): JsonResp(200, {"workflow_runs": [running, done]}),
+                  ("GET", "/actions/runs/8/artifacts"): JsonResp(200, {"artifacts": [art]}),
+                  ("GET", "/artifacts/1/zip"): JsonResp(200, None, buf.getvalue())}
+        got = hosted.Actions(FakeSession(routes), "octo/r").latest_log(PASS)
         self.assertEqual(got["text"], "build log ZEBRA")
-        self.assertEqual(got["run_id"], 77)
+        self.assertEqual((got["run_id"], got["run_number"]), (8, 8))  # the running one is skipped
+        self.assertEqual(got["run_url"], "https://github.com/octo/r/actions/runs/8")
         with self.assertRaises(hosted.HostedError) as cm:
-            hosted.Actions(s, "octo/r").latest_log("another passphrase")
+            hosted.Actions(FakeSession(routes), "octo/r").latest_log("another passphrase")
         self.assertEqual(cm.exception.kind, "passphrase")
-        s2 = FakeSession({("GET", "/actions/artifacts"): JsonResp(200, {"artifacts": [{**art, "expired": True}]})})
+
+    def test_latest_log_explains_a_run_that_left_no_log(self):
+        done = {"id": 8, "run_number": 8, "status": "completed", "conclusion": "failure",
+                "html_url": "https://github.com/octo/r/actions/runs/8"}
+        # An OLDER run's log is never shown in its place.
+        s = FakeSession({("GET", "/runs"): JsonResp(200, {"workflow_runs": [done]}),
+                         ("GET", "/actions/runs/8/artifacts"): JsonResp(200, {"artifacts": []}),
+                         ("GET", "/actions/artifacts"): JsonResp(200, {"artifacts": [{"name": "hosted-log"}]})})
         with self.assertRaises(hosted.HostedError) as cm:
-            hosted.Actions(s2, "octo/r").latest_log(PASS)
+            hosted.Actions(s, "octo/r").latest_log(PASS)
         self.assertEqual(cm.exception.kind, "no_log")
-        evil = {**art, "archive_download_url": "https://evil.example/zip"}
-        s3 = FakeSession({("GET", "/actions/artifacts"): JsonResp(200, {"artifacts": [evil]})})
+        self.assertIn("(#8) stopped before writing a build log", cm.exception.message)
+        self.assertIn("https://github.com/octo/r/actions/runs/8", cm.exception.message)
+        s = FakeSession({("GET", "/runs"): JsonResp(200, {"workflow_runs": [{"id": 1, "status": "queued"}]})})
         with self.assertRaises(hosted.HostedError) as cm:
-            hosted.Actions(s3, "octo/r").latest_log(PASS)
+            hosted.Actions(s, "octo/r").latest_log(PASS)
+        self.assertEqual(cm.exception.kind, "no_run")
+        expired = {"name": "hosted-log", "expired": True, "archive_download_url": "https://api.github.com/x"}
+        s = FakeSession({("GET", "/runs"): JsonResp(200, {"workflow_runs": [done]}),
+                         ("GET", "/actions/runs/8/artifacts"): JsonResp(200, {"artifacts": [expired]})})
+        with self.assertRaises(hosted.HostedError) as cm:
+            hosted.Actions(s, "octo/r").latest_log(PASS)
+        self.assertEqual(cm.exception.kind, "expired")
+        evil = {"name": "hosted-log", "expired": False, "archive_download_url": "https://evil.example/zip"}
+        s = FakeSession({("GET", "/runs"): JsonResp(200, {"workflow_runs": [done]}),
+                         ("GET", "/actions/runs/8/artifacts"): JsonResp(200, {"artifacts": [evil]})})
+        with self.assertRaises(hosted.HostedError) as cm:
+            hosted.Actions(s, "octo/r").latest_log(PASS)
         self.assertEqual(cm.exception.kind, "url")
+
+    def test_environment_is_limited_to_the_default_branch(self):
+        s = FakeSession({("PUT", "/environments/hosted-site"): JsonResp(200, {"id": 42}),
+                         ("GET", "/deployment-branch-policies"): JsonResp(200, {"branch_policies": []}),
+                         ("POST", "/deployment-branch-policies"): JsonResp(200, {})})
+        self.assertEqual(hosted.Actions(s, "octo/r").ensure_environment("trunk"), {"id": 42})
+        put = [c for c in s.calls if c[0] == "PUT"][0]
+        self.assertEqual(put[2], {"deployment_branch_policy": {"protected_branches": False,
+                                                               "custom_branch_policies": True}})
+        self.assertIn(("POST", "https://api.github.com/repos/octo/r/environments/hosted-site/"
+                               "deployment-branch-policies", {"name": "trunk", "type": "branch"}), s.calls)
+        # Already limited: no second rule.
+        s = FakeSession({("PUT", "/environments/hosted-site"): JsonResp(200, {"id": 42}),
+                         ("GET", "/deployment-branch-policies"): JsonResp(200, {"branch_policies": [{"name": "main"}]})})
+        hosted.Actions(s, "octo/r").ensure_environment("main")
+        self.assertFalse([c for c in s.calls if c[0] == "POST"])
+        s = FakeSession({("PUT", "/environments/hosted-site"): JsonResp(422, {})})
+        with self.assertRaises(hosted.HostedError):
+            hosted.Actions(s, "octo/r").ensure_environment("main")
+        self.assertEqual(hosted.environment_url("octo/r", 42),
+                         "https://github.com/octo/r/settings/environments/42/edit")
+        self.assertEqual(hosted.environment_url("octo/r", None), "https://github.com/octo/r/settings/environments")
+
+    def test_secret_info_and_state(self):
+        env = FakeSession({("GET", "/environments/hosted-site/secrets/REPODOCTOR_HOSTED"):
+                           JsonResp(200, {"name": "REPODOCTOR_HOSTED", "updated_at": "2026-12-06T10:00:00Z"})})
+        self.assertEqual(hosted.Actions(env, "octo/r").secret_info(),
+                         {"scope": "environment", "updated_at": "2026-12-06T10:00:00Z"})
+        repo = FakeSession({("GET", "/actions/secrets/REPODOCTOR_HOSTED"):
+                            JsonResp(200, {"updated_at": "2026-12-06T10:00:00Z"})})
+        self.assertEqual(hosted.Actions(repo, "octo/r").secret_info()["scope"], "repo")
+        self.assertEqual(hosted.Actions(FakeSession({}), "octo/r").secret_info(), {"scope": "", "updated_at": ""})
+        denied = FakeSession({("GET", "/secrets/REPODOCTOR_HOSTED"): JsonResp(403, {})})
+        with self.assertRaises(hosted.HostedError):
+            hosted.Actions(denied, "octo/r").secret_info()
+        saved = {"scope": "environment", "updated_at": "2026-12-06T10:00:00Z"}
+        self.assertEqual(hosted.secret_state(saved, "2026-12-06T09:00:00+00:00"), "ok")
+        self.assertEqual(hosted.secret_state(saved, "2026-12-06T10:00:30+00:00"), "ok")  # clock slack
+        self.assertEqual(hosted.secret_state(saved, "2026-12-06T11:00:00+00:00"), "stale")
+        self.assertEqual(hosted.secret_state({"scope": ""}, "x"), "missing")
+        self.assertEqual(hosted.secret_state(None, "x"), "unknown")
+
+    def test_run_artifact(self):
+        s = FakeSession({("GET", "/actions/runs/5/artifacts"): JsonResp(200, {"artifacts": [{"name": "hosted-log"}]})})
+        self.assertEqual(hosted.Actions(s, "octo/r").run_artifact(5), {"name": "hosted-log"})
+        s = FakeSession({("GET", "/actions/runs/5/artifacts"): JsonResp(200, {"artifacts": []})})
+        self.assertIsNone(hosted.Actions(s, "octo/r").run_artifact(5))
 
 
 # ----------------------------------------------------------------------
@@ -387,7 +459,7 @@ def hosted_data():
              "commits": [{"summary": "Last " + XSS}], "age_days": 0, "session_url": SESSION}]},
         "projects": {"items": [{"packet": packet, "markdown": "# Resume: zebra " + XSS,
                                 "one_liner": "Zebra does things."}, {"packet": {}}, "junk"],
-                     "quiet": 4, "days": 60},
+                     "quiet": 4, "more": 2, "limit": 20, "days": 60},
         "portfolio": [{"tag": "School", "rows": [{"name": "zebra", "full_name": "o/zebra", "grade": "A",
                                                   "tone": "good", "summary": "ok",
                                                   "html_url": "https://github.com/o/zebra"},
@@ -456,6 +528,8 @@ class TestHostedScreens(unittest.TestCase):
         self.assertIn(f'data-nav-parent="sn-projects"', self.page)
         self.assertIn("COPY PACKET", self.page)
         self.assertIn("4 quieter projects", self.page)
+        self.assertIn("2 more recently active projects aren&#39;t shown here (packets cover the 20 most recently pushed)",
+                      self.page)
         # Portfolio rows link to the packet only when there is one.
         rows = self.view["portfolio"]["themes"][0]["rows"]
         self.assertEqual(rows[0]["packet"], x["id"])
@@ -605,6 +679,22 @@ class TestHostedBuildEndToEnd(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(out, "deployed.zip")))
         self.assertIn("Build failed during github", self.open_log(out))
 
+    def test_github_down_is_not_called_a_bad_token(self):
+        proc, out = self.run_build(mode="github_down")
+        self.assertEqual(proc.returncode, 1)
+        self.assert_public_output_is_clean(proc)
+        self.assertIn("HTTP 503", proc.stdout)
+        self.assertIn("not your token", proc.stdout)
+        self.assertNotIn("rejected the token", proc.stdout)
+
+    def test_notes_download_breaking_midway_still_builds(self):
+        proc, out = self.run_build(mode="notes_drop")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assert_public_output_is_clean(proc)
+        self.assertIn("Built without your synced notes", proc.stdout)
+        self.assertIn("ChunkedEncodingError", proc.stdout)
+        self.assertTrue(os.path.exists(os.path.join(out, "deployed.zip")))
+
     def test_site_gone(self):
         proc, out = self.run_build(mode="site_gone")
         self.assertEqual(proc.returncode, 1)
@@ -625,6 +715,52 @@ class TestHostedBuildEndToEnd(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout)
         self.assertEqual(sorted(os.listdir(dest)), ["_headers", "index.html", "robots.txt"])
         self.assertFalse(os.path.exists(os.path.join(out, "deployed.zip")))
+
+
+class TestHostedBuildSetup(unittest.TestCase):
+    """The GitHub job holds the owner's tokens: it must install only exact,
+    hash-checked packages, read the key only from main, and never print it."""
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def read(self, name):
+        with open(os.path.join(self.ROOT, name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_locked_requirements_cover_every_runtime_package(self):
+        def name(line):
+            return re.split(r"[<>=!~\[ ;]", line.strip(), maxsplit=1)[0].lower().replace("_", "-")
+        wanted = {name(l) for l in self.read("requirements.txt").splitlines()
+                  if l.strip() and not l.lstrip().startswith("#")}
+        wanted.discard("pytest")  # tests never run in the hosted job
+        locked = {}
+        current = None
+        for line in self.read("requirements-hosted.txt").splitlines():
+            if line and not line[0].isspace() and not line.startswith("#"):
+                m = re.match(r"^([A-Za-z0-9_.\-]+)==([^ \\]+)", line)
+                self.assertIsNotNone(m, f"not an exact pin: {line}")
+                current = m.group(1).lower().replace("_", "-")
+                locked[current] = []
+            elif line.strip().startswith("--hash=sha256:") and current:
+                locked[current].append(line)
+        self.assertTrue(wanted <= set(locked), f"missing from requirements-hosted.txt: {wanted - set(locked)}")
+        self.assertNotIn("pytest", locked)
+        for pkg, hashes in locked.items():
+            self.assertTrue(hashes, f"{pkg} has no hash")
+
+    def test_workflow_installs_hash_checked_and_reads_the_key_only_from_main(self):
+        wf = self.read(os.path.join(".github", "workflows", "hosted-site.yml"))
+        self.assertIn("--require-hashes -r requirements-hosted.txt", wf)
+        self.assertNotIn("-r requirements.txt", wf)
+        self.assertIn("environment: hosted-site", wf)
+        self.assertEqual(hosted.ENVIRONMENT, "hosted-site")
+        self.assertIn("permissions:\n  contents: read", wf)
+        self.assertIn("persist-credentials: false", wf)
+        # Only the build step sees the secret.
+        self.assertEqual(wf.count("secrets.REPODOCTOR_HOSTED"), 1)
+        self.assertEqual(wf.count(f"name: {hosted.ARTIFACT_NAME}"), 1)
+        # Never pull_request triggers: a fork's PR must not reach the job.
+        self.assertNotIn("pull_request", wf)
 
 
 if __name__ == "__main__":

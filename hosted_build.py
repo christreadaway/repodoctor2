@@ -173,6 +173,15 @@ def main(argv: list[str] | None = None) -> int:
     return code
 
 
+class GitHubUnavailable(Exception):
+    """GitHub answered the sign-in check with something other than 200 or
+    401: an outage or rate limit, not a bad token."""
+
+    def __init__(self, status):
+        super().__init__(f"GitHub answered HTTP {status}")
+        self.status = status
+
+
 def _public_failure(phase: str, e: Exception) -> str:
     """A fixed, safe sentence for the public log: the step and the error's
     type, never its text (GitHub and Netlify errors can name repos)."""
@@ -185,11 +194,15 @@ def _public_failure(phase: str, e: Exception) -> str:
         return ("GitHub rejected the token in the setup key (expired, revoked, or missing the 'repo' "
                 "scope). Log in to RepoDoctor on your Mac with a working token, then copy the new setup "
                 "key into GitHub (Settings -> Hosted site -> SHOW SETUP KEY).")
+    if isinstance(e, GitHubUnavailable):
+        return (f"GitHub didn't answer the sign-in check (HTTP {int(e.status)}). That's usually a short GitHub "
+                "outage or rate limit, not your token. The next run will retry.")
     if isinstance(e, requests.RequestException):
-        return f"Couldn't reach GitHub during the {phase} step ({type(e).__name__}). The next run will retry."
+        return (f"A network request failed during the {phase} step ({type(e).__name__}). The next run will "
+                "retry.")
     return (f"The build failed during the {phase} step ({type(e).__name__}). The details are in the "
             "encrypted build log: in RepoDoctor on your Mac, open Settings -> Hosted site and press "
-            "VIEW LAST LOG.")
+            "VIEW BUILD LOG.")
 
 
 def _build(cfg: dict, build: Build, trigger: str, header: list[str], dry_out: str):
@@ -219,6 +232,9 @@ def _build(cfg: dict, build: Build, trigger: str, header: list[str], dry_out: st
         client = gh.GitHubClient(cfg["github_token"])
         user = client.verify_token()
         if not user or not user.get("login"):
+            status = getattr(client, "last_verify_status", None)
+            if status not in (None, 401):  # GitHub down or rate limiting: the token may be fine
+                raise GitHubUnavailable(status)
             raise gh.GitHubAuthError("verify_token returned nothing")
         scopes = {s.strip() for s in (user.get("_scopes") or "").split(",") if s.strip()}
         if scopes and "repo" not in scopes:

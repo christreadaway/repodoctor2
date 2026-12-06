@@ -159,6 +159,9 @@ class GitHubClient:
     def verify_token(self) -> dict | None:
         """Verify the PAT and return user info, or None if invalid."""
         resp = self._get(f"{GITHUB_API}/user", raise_on_auth_error=False)
+        # Kept so a caller can tell a rejected token (401) from GitHub being
+        # down or rate limiting (5xx / 403 / 429), which also return None.
+        self.last_verify_status = resp.status_code
         if resp.status_code == 200:
             data = resp.json()
             scopes = resp.headers.get("X-OAuth-Scopes", "")

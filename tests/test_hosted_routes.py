@@ -52,9 +52,15 @@ class FakeGitHubActions:
         self.dispatch_status = 204
         self.default_branch = "main"
         self.runs = []
-        self.artifacts = []
+        self.run_artifacts = {}        # run id -> that run's artifacts
         self.artifact_zip = b""
         self.tokens = []
+        self.env_status = 200          # PUT /environments/hosted-site
+        self.env_id = 42
+        self.branch_policies = []
+        # When each scope's REPODOCTOR_HOSTED secret was last saved: None
+        # (not there), "now" (saved just now) or a timestamp.
+        self.secret_at = {"environment": "now", "repo": None}
 
     def session(self, token):
         self.tokens.append(token)
@@ -77,13 +83,48 @@ class FakeGitHubActions:
             return Resp(self.dispatch_status, {})
         if method == "GET" and path.endswith("/runs"):
             return Resp(200, {"workflow_runs": self.runs})
-        if method == "GET" and path == "/actions/artifacts":
-            return Resp(200, {"artifacts": self.artifacts})
+        if method == "GET" and path.startswith("/actions/runs/") and path.endswith("/artifacts"):
+            run_id = int(path.split("/")[3])
+            return Resp(200, {"artifacts": self.run_artifacts.get(run_id, [])})
+        if method == "PUT" and path == "/environments/hosted-site":
+            return Resp(self.env_status, {"id": self.env_id, "name": "hosted-site"})
+        if path == "/environments/hosted-site/deployment-branch-policies":
+            if method == "GET":
+                return Resp(200, {"branch_policies": [{"name": n} for n in self.branch_policies]})
+            self.branch_policies.append(kw["json"]["name"])
+            return Resp(200, {"name": kw["json"]["name"]})
+        for scope, secret_path in (("environment", "/environments/hosted-site/secrets/REPODOCTOR_HOSTED"),
+                                   ("repo", "/actions/secrets/REPODOCTOR_HOSTED")):
+            if method == "GET" and path == secret_path:
+                at = self.secret_at.get(scope)
+                if at is None:
+                    return Resp(404, {})
+                if at == "now":
+                    at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                return Resp(200, {"name": "REPODOCTOR_HOSTED", "updated_at": at})
         return Resp(404, {})
 
     def get(self, url, **kw):
         self.calls.append(("GET", url, None))
         return Resp(200, None, self.artifact_zip)
+
+    def log_zip(self, text: bytes, passphrase: str = PASSPHRASE) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("log.bin", hosted.seal(text, passphrase))
+        return buf.getvalue()
+
+
+def artifact(run_id: int, expired: bool = False) -> dict:
+    return {"name": "hosted-log", "expired": expired, "size_in_bytes": 10, "created_at": "2026-12-06T10:05:00Z",
+            "archive_download_url": f"https://api.github.com/repos/{REPO}/actions/artifacts/{run_id}5/zip",
+            "workflow_run": {"id": run_id}}
+
+
+def run(run_id: int, number: int, conclusion: str = "success", status: str = "completed",
+        event: str = "schedule") -> dict:
+    return {"id": run_id, "run_number": number, "status": status, "conclusion": conclusion, "event": event,
+            "created_at": "2026-12-06T10:00:00Z", "html_url": f"https://github.com/{REPO}/actions/runs/{run_id}"}
 
 
 class TestHostedRoutes(unittest.TestCase):
@@ -225,18 +266,18 @@ class TestHostedRoutes(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.headers["Cache-Control"], "no-store")
         self.assertEqual(r.headers["Referrer-Policy"], "same-origin")
-        # Never no-referrer on an app page: the browser would post its forms
-        # (RUN NOW on this page) as Origin "null", and the guard refuses those.
-        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app.py")).read()
-        self.assertNotIn('headers["Referrer-Policy"] = "no-referrer"', src)
-        r2 = self.client.post("/hosted/run", headers={"Origin": "null"})
-        self.assertEqual(r2.status_code, 403)
-        r2 = self.client.post("/hosted/run", headers={"Origin": "http://localhost"})
-        self.assertEqual(r2.status_code, 302)
-        self.flashes()
         html = r.get_data(as_text=True)
         self.assertIn("one last step", html)
-        self.assertIn("https://github.com/tester/repodoctor2/settings/secrets/actions/new", html)
+        # The key goes into the hosted-site environment, which only the
+        # default branch can read; the page links straight to it.
+        self.assertIn(("PUT", "/environments/hosted-site",
+                       {"deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True}}),
+                      self.gh.calls)
+        self.assertIn(("POST", "/environments/hosted-site/deployment-branch-policies",
+                       {"name": "main", "type": "branch"}), self.gh.calls)
+        self.assertIn("https://github.com/tester/repodoctor2/settings/environments/42/edit", html)
+        self.assertIn("Add environment secret", html)
+        self.assertNotIn("/settings/secrets/actions/new", html)
         # The key holds exactly what GitHub needs.
         cfg = hosted.parse_setup_key(self.key_from(r))
         self.assertEqual(cfg["github_token"], GH_PAT)
@@ -262,6 +303,8 @@ class TestHostedRoutes(unittest.TestCase):
         self.assertTrue(hs["on"])
         self.assertEqual(hs["repo"], REPO)
         self.assertEqual(hs["key_fp"], hosted.key_fingerprint(self.key_from(r)))
+        self.assertEqual((hs["secret_target"], hs["env_id"], hs["branch"]), ("environment", 42, "main"))
+        self.assertTrue(hs["key_changed_at"])
         on_disk = json.dumps(hs) + open(os.path.join(models.USER_DATA_DIR, "hosted.json")).read()
         for secret in (GH_PAT, TOKEN, PASSPHRASE):
             self.assertNotIn(secret, on_disk)
@@ -270,11 +313,49 @@ class TestHostedRoutes(unittest.TestCase):
         for secret in (GH_PAT, TOKEN, PASSPHRASE):
             self.assertNotIn(secret, log)
 
-        # Turning on again reuses the notes site.
-        FakeNetlify.calls = []
+        # Never no-referrer on an app page: the browser would post its forms
+        # (RUN NOW on this page) as Origin "null", and the guard refuses those.
+        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app.py")).read()
+        self.assertNotIn('headers["Referrer-Policy"] = "no-referrer"', src)
+        r2 = self.client.post("/hosted/run", headers={"Origin": "null"})
+        self.assertEqual(r2.status_code, 403)
+        r2 = self.client.post("/hosted/run", headers={"Origin": "http://localhost"})
+        self.assertEqual(r2.status_code, 302)
+        self.flashes()
+
+        # Turning on again reuses the notes site, the environment's branch
+        # rule, and (same key) when the key was first shown.
+        FakeNetlify.calls, self.gh.calls = [], []
         self.assertEqual(self.turn_on().status_code, 200)
         self.assertNotIn(("create_site",), FakeNetlify.calls)
         self.assertIn(("get_site", "site-123"), FakeNetlify.calls)
+        self.assertFalse([c for c in self.gh.calls if c[0] == "POST" and "branch-policies" in c[1]])
+        self.assertEqual(hosted.get_settings()["key_changed_at"], hs["key_changed_at"])
+
+    def test_turn_on_falls_back_to_a_repository_secret(self):
+        # e.g. a private repo on a free plan: GitHub won't make environments.
+        self.gh.env_status = 403
+        r = self.turn_on()
+        self.assertEqual(r.status_code, 200)
+        html = r.get_data(as_text=True)
+        self.assertIn("https://github.com/tester/repodoctor2/settings/secrets/actions/new", html)
+        self.assertNotIn("Add environment secret", html)
+        hs = hosted.get_settings()
+        self.assertEqual(hs["secret_target"], "repo")
+        self.assertNotIn("env_id", hs)
+        # The warning shows on the key page itself (it's not a redirect).
+        warn = html[html.index('<div class="flash flash-warning">'):]
+        self.assertIn("repository secret instead", warn[:warn.index("</div>")])
+        self.assertEqual(self.flashes(), [])
+        # RUN NOW finds it there.
+        self.gh.secret_at = {"environment": None, "repo": "now"}
+        self.client.post("/hosted/run")
+        (cat, msg), = self.flashes()
+        self.assertEqual(cat, "success")
+        self.assertEqual(hosted.get_settings()["secret"]["scope"], "repo")
+        html = self.client.get("/settings").get_data(as_text=True)
+        self.assertIn("GitHub has your setup key", html)
+        self.assertIn("as a repository secret", html)
 
     def test_turn_on_removes_a_notes_site_it_could_not_fill(self):
         FakeNetlify.deploy_error = nf.NetlifyError("Upload failed.", status=500)
@@ -319,13 +400,19 @@ class TestHostedRoutes(unittest.TestCase):
         self.assertEqual(cat, "success")
         self.assertIn("3 to 5 minutes", msg)
         self.assertIn(("POST", "/actions/workflows/hosted-site.yml/dispatches", {"ref": "main"}), self.gh.calls)
-        self.assertEqual(self.notes_deploys("site-123"), [])  # unchanged notes aren't re-sent
+        # RUN NOW always re-sends the notes (the one way to repair a copy
+        # that went missing on Netlify), even unchanged.
+        self.assertEqual(len(self.notes_deploys("site-123")), 1)
         models.save_groups({"Church": ["yak"]})
         self.client.post("/hosted/run")
         self.flashes()
-        self.assertEqual(len(self.notes_deploys("site-123")), 1)
+        self.assertEqual(len(self.notes_deploys("site-123")), 2)
         self.assertEqual(self.open_notes(FakeNetlify.deployed[-1])["files"]["groups"], {"Church": ["yak"]})
         self.assertTrue(hosted.get_settings()["last_run_requested_at"])
+        # The scan's background sync still skips unchanged notes.
+        FakeNetlify.calls = []
+        self.assertIsNone(self.m._hosted_sync_notes("scan"))
+        self.assertEqual(self.notes_deploys("site-123"), [])
 
     def test_run_now_turns_a_paused_schedule_back_on_and_reports_refusals(self):
         self.turn_on()
@@ -341,12 +428,122 @@ class TestHostedRoutes(unittest.TestCase):
         self.assertEqual(cat, "error")
         self.assertIn("'repo' scope", msg)
 
-    def test_run_now_warns_when_the_key_changed(self):
+    def test_run_now_refuses_when_the_key_changed(self):
         self.turn_on()
+        self.flashes()
         self.m._snapshot_secrets = {"netlify_token": TOKEN, "passphrase": "violet harbor eleven candle"}
+        self.gh.calls = []
         self.client.post("/hosted/run")
         (cat, msg), = self.flashes()
-        self.assertIn("this run uses the old one", msg)
+        self.assertEqual(cat, "error")
+        self.assertIn("a run now would use the old one", msg)
+        self.assertFalse([c for c in self.gh.calls if c[1].endswith("/dispatches")])
+
+    def test_run_now_refuses_until_github_has_the_current_key(self):
+        self.turn_on()
+        self.flashes()
+        # Not in GitHub at all.
+        self.gh.secret_at = {"environment": None, "repo": None}
+        self.gh.calls = []
+        self.client.post("/hosted/run")
+        (cat, msg), = self.flashes()
+        self.assertEqual(cat, "error")
+        self.assertIn("GitHub doesn't have your setup key yet", msg)
+        self.assertFalse([c for c in self.gh.calls if c[1].endswith("/dispatches")])
+        html = self.client.get("/settings").get_data(as_text=True)
+        self.assertIn("GitHub doesn't have your setup key yet (checked", html)
+        # Saved before this key was first shown: an older key.
+        self.gh.secret_at = {"environment": "2026-01-01T00:00:00Z", "repo": None}
+        self.client.post("/hosted/run")
+        (cat, msg), = self.flashes()
+        self.assertEqual(cat, "error")
+        self.assertIn("GitHub still has an older setup key", msg)
+        self.assertFalse([c for c in self.gh.calls if c[1].endswith("/dispatches")])
+        html = self.client.get("/settings").get_data(as_text=True)
+        self.assertIn("GitHub has an older setup key (saved", html)
+        # Replaced on GitHub: RUN NOW goes, and the card says it's there.
+        self.gh.secret_at = {"environment": "now", "repo": None}
+        self.client.post("/hosted/run")
+        (cat, msg), = self.flashes()
+        self.assertEqual(cat, "success")
+        self.assertTrue([c for c in self.gh.calls if c[1].endswith("/dispatches")])
+        html = self.client.get("/settings").get_data(as_text=True)
+        self.assertIn("GitHub has your setup key", html)
+        self.assertIn("readable only by runs from your main branch", html)
+        # GitHub couldn't be asked: carry on rather than block (the build
+        # log says what went wrong if the key really is bad).
+        self.gh.secret_at = {"environment": "now", "repo": None}
+        with patch.object(hosted.Actions, "secret_info", side_effect=hosted.HostedError("x", status=500)):
+            self.client.post("/hosted/run")
+        (cat, msg), = self.flashes()
+        self.assertEqual(cat, "success")
+        log = open(os.path.join(models.DATA_DIR, "logs", "hosted.log")).read()
+        self.assertIn('"secret_check_error"', log)
+
+    def test_a_new_passphrase_pauses_github_until_it_has_the_new_key(self):
+        self.turn_on()
+        self.flashes()
+        self.gh.secret_at = {"environment": "2026-01-01T00:00:00Z", "repo": None}  # GitHub has the old key
+        new_pass = "violet harbor eleven candle"
+        self.gh.calls = []
+        r = self.client.post("/snapshot/setup", data={"netlify_token": "", "passphrase": new_pass,
+                                                      "passphrase_confirm": new_pass, "password": PASSWORD})
+        self.assertEqual(r.status_code, 302)
+        msgs = self.flashes("snapshot-")
+        self.assertTrue(any("rebuilds of your hosted site are paused" in m for _, m in msgs), msgs)
+        self.assertIn(("PUT", "/actions/workflows/hosted-site.yml/disable", None), self.gh.calls)
+        self.assertTrue(hosted.get_settings()["paused_for_key"])
+        html = self.client.get("/settings").get_data(as_text=True)
+        self.assertIn("GitHub's rebuilds are paused: your passphrase or site changed", html)
+        # The "key changed" line isn't repeated on top of the paused one.
+        self.assertNotIn("Your setup key changed since you put it in GitHub", html)
+        # RUN NOW: the key changed, so nothing starts and nothing is re-enabled.
+        self.gh.calls = []
+        self.client.post("/hosted/run")
+        self.assertIn("a run now would use the old one", self.flashes()[0][1])
+        self.assertFalse([c for c in self.gh.calls if c[0] in ("PUT", "POST")])
+        # TURN ON while paused shows the key but leaves the schedule paused.
+        self.turn_on()
+        self.flashes()
+        self.assertNotIn(("PUT", "/actions/workflows/hosted-site.yml/enable", None), self.gh.calls)
+        self.assertTrue(hosted.get_settings()["paused_for_key"])
+        # The new key is shown; GitHub still has the old one: refused.
+        r = self.client.post("/hosted/key", data={"password": PASSWORD})
+        self.assertEqual(hosted.parse_setup_key(self.key_from(r))["passphrase"], new_pass)
+        self.flashes()
+        self.client.post("/hosted/run")
+        self.assertIn("GitHub still has an older setup key", self.flashes()[0][1])
+        self.assertFalse([c for c in self.gh.calls if c[1].endswith("/dispatches")])
+        # Pasted into GitHub: RUN NOW turns the schedule back on and starts.
+        self.gh.secret_at = {"environment": "now", "repo": None}
+        self.gh.calls = []
+        self.client.post("/hosted/run")
+        (cat, msg), = self.flashes()
+        self.assertEqual(cat, "success")
+        seq = [(c[0], c[1].rsplit("/", 1)[-1]) for c in self.gh.calls]
+        self.assertLess(seq.index(("PUT", "enable")), seq.index(("POST", "dispatches")))
+        self.assertNotIn("paused_for_key", hosted.get_settings())
+        html = self.client.get("/settings").get_data(as_text=True)
+        self.assertNotIn("GitHub's rebuilds are paused", html)
+
+    def test_a_recreated_phone_site_pauses_github_too(self):
+        self.turn_on()
+        self.flashes()
+        models.save_snapshot_state({})
+        self.gh.calls = []
+        self.client.post("/snapshot/recreate")
+        self.assertIn(("PUT", "/actions/workflows/hosted-site.yml/disable", None), self.gh.calls)
+        self.assertTrue(hosted.get_settings()["paused_for_key"])
+        # When GitHub won't pause, the owner is told how to do it by hand.
+        hosted.update_settings(paused_for_key=None)
+        models.save_snapshot_state({})
+        self.gh.workflow_status = 200
+        with patch.object(hosted.Actions, "disable", side_effect=hosted.HostedError("GitHub is down.", status=503)):
+            self.client.post("/snapshot/recreate")
+        msgs = self.flashes("snapshot-")
+        self.assertTrue(any("couldn't pause GitHub's rebuilds" in m and "/actions/workflows/hosted-site.yml" in m
+                            for _, m in msgs), msgs)
+        self.assertNotIn("paused_for_key", hosted.get_settings())
 
     def test_check_records_runs(self):
         self.turn_on()
@@ -356,6 +553,7 @@ class TestHostedRoutes(unittest.TestCase):
                         {"id": 1, "run_number": 11, "status": "completed", "conclusion": "success",
                          "event": "workflow_dispatch", "created_at": "2026-12-06T08:00:00Z",
                          "html_url": "javascript:alert(1)"}]
+        self.gh.run_artifacts = {1: [artifact(1)]}
         self.client.post("/hosted/check")
         (cat, msg), = self.flashes()
         self.assertEqual(cat, "error")
@@ -379,28 +577,96 @@ class TestHostedRoutes(unittest.TestCase):
         self.client.post("/hosted/check")
         self.assertIn("hasn't run", self.flashes()[-1][1])
 
+    def test_check_spots_a_green_run_that_built_nothing(self):
+        # With no REPODOCTOR_HOSTED secret, a scheduled run exits green
+        # without building; only its missing build log gives it away.
+        self.turn_on()
+        self.flashes()
+        self.gh.secret_at = {"environment": None, "repo": None}
+        self.gh.runs = [run(3, 13)]
+        self.client.post("/hosted/check")
+        msgs = self.flashes()
+        self.assertIn(("warning", "GitHub doesn't have your setup key yet, so its rebuilds build nothing. Open "
+                       "Show the setup key again below, paste it into GitHub as REPODOCTOR_HOSTED, then RUN NOW."),
+                      msgs)
+        err = [m for c, m in msgs if c == "error"]
+        self.assertEqual(len(err), 1)
+        self.assertIn("(#13) finished without building anything", err[0])
+        self.assertFalse([m for c, m in msgs if c == "success"])
+        self.assertEqual(hosted.get_settings()["last_check"]["runs"][0]["label"], "Built nothing (no setup key)")
+        html = self.client.get("/settings").get_data(as_text=True)
+        self.assertIn("Built nothing (no setup key)", html)
+        # Once the run leaves its log, it counts as built.
+        self.gh.secret_at = {"environment": "now", "repo": None}
+        self.gh.run_artifacts = {3: [artifact(3)]}
+        self.client.post("/hosted/check")
+        msgs = self.flashes()
+        self.assertEqual([c for c, _ in msgs], ["success"])
+        # A run still in progress isn't judged by its (not yet written) log.
+        self.gh.runs = [run(4, 14, conclusion=None, status="in_progress")]
+        self.gh.calls = []
+        self.client.post("/hosted/check")
+        self.assertFalse([c for c in self.gh.calls if "/actions/runs/" in c[1]])
+        self.assertIn("is running now", self.flashes()[-1][1])
+
+    def test_check_discards_its_result_if_turned_off_meanwhile(self):
+        self.turn_on()
+        self.flashes()
+        self.gh.runs = [run(3, 13)]
+        self.gh.run_artifacts = {3: [artifact(3)]}
+        real_runs = hosted.Actions.runs
+
+        def runs_then_turn_off(actions, n=5):
+            out = real_runs(actions, n)
+            hosted.clear_settings()  # TURN OFF lands while CHECK talks to GitHub
+            return out
+        with patch.object(hosted.Actions, "runs", runs_then_turn_off):
+            self.client.post("/hosted/check")
+        self.assertEqual(hosted.get_settings(), {})
+        self.assertEqual(self.flashes(), [])
+
     def test_build_log_page(self):
         self.turn_on()
         r = self.client.get("/hosted/log", headers={"Sec-Fetch-Site": "cross-site"})
         self.assertEqual(r.status_code, 403)
         r = self.client.get("/hosted/log")
         self.assertEqual(r.status_code, 302)
-        self.assertIn("no build log yet", self.flashes()[0][1])
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w") as zf:
-            zf.writestr("log.bin", hosted.seal(b"Hosted build started\n<b>step</b> ok", PASSPHRASE))
-        self.gh.artifact_zip = buf.getvalue()
-        self.gh.artifacts = [{"archive_download_url": "https://api.github.com/repos/tester/repodoctor2/actions/"
-                                                      "artifacts/5/zip", "created_at": "2026-12-06T10:00:00Z",
-                              "expired": False, "size_in_bytes": 10, "workflow_run": {"id": 777}}]
+        self.assertIn("GitHub hasn't finished a rebuild yet", self.flashes()[0][1])
+        # The newest finished run (#21) left no log: say why, and never show
+        # an older run's log in its place.
+        self.gh.runs = [run(800, 22, conclusion=None, status="in_progress"), run(777, 21), run(700, 20)]
+        self.gh.run_artifacts = {700: [artifact(700)]}
+        self.gh.artifact_zip = self.gh.log_zip(b"OLD RUN LOG")
+        r = self.client.get("/hosted/log")
+        self.assertEqual(r.status_code, 302)
+        (cat, msg), = self.flashes()
+        self.assertEqual(cat, "error")
+        self.assertIn("The latest rebuild (#21) stopped before writing a build log", msg)
+        self.assertIn("https://github.com/tester/repodoctor2/actions/runs/777", msg)
+        html = self.client.get("/settings").get_data(as_text=True)
+        self.assertNotIn("OLD RUN LOG", html)
+        # Expired.
+        self.gh.run_artifacts = {777: [artifact(777, expired=True)]}
+        self.client.get("/hosted/log")
+        self.assertIn("has expired", self.flashes()[0][1])
+        # Its own log.
+        self.gh.run_artifacts = {777: [artifact(777)], 700: [artifact(700)]}
+        self.gh.artifact_zip = self.gh.log_zip(b"Hosted build started\n<b>step</b> ok")
         r = self.client.get("/hosted/log")
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.headers["Cache-Control"], "no-store")
         html = r.get_data(as_text=True)
         self.assertIn("Hosted build started", html)
         self.assertIn("&lt;b&gt;step&lt;/b&gt;", html)
-        self.assertIn("https://github.com/tester/repodoctor2/actions/runs/777", html)
+        self.assertIn("(#21,", html)
+        self.assertIn('href="https://github.com/tester/repodoctor2/actions/runs/777"', html)
         self.assertIn("COPY FOR CLAUDE CODE", html)
+        self.assertIn(("GET", "https://api.github.com/repos/tester/repodoctor2/actions/artifacts/7775/zip", None),
+                      self.gh.calls)
+        # Written under an older passphrase.
+        self.gh.artifact_zip = self.gh.log_zip(b"x", passphrase="an older passphrase entirely")
+        self.client.get("/hosted/log")
+        self.assertIn("didn't open with your current passphrase", self.flashes()[0][1])
 
     def test_show_key_again_needs_the_password_and_resyncs_for_a_new_key(self):
         self.turn_on()

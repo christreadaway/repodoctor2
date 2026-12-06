@@ -952,8 +952,16 @@ def _hosted_settings_context() -> dict:
     try:
         import hosted
         hs = hosted.get_settings()
+        # What the last check learned about GitHub's secret, judged against
+        # the key as it is NOW (a key shown since then may be newer).
+        sec = hs.get("secret") if isinstance(hs.get("secret"), dict) else {}
+        if sec.get("state") in ("ok", "stale", "missing"):
+            sec = {**sec, "state": hosted.secret_state(
+                {"scope": sec.get("scope", ""), "updated_at": sec.get("updated_at", "")},
+                hs.get("key_changed_at") or hs.get("key_shown_at") or "")}
         return {
             "hosted": hs,
+            "hosted_secret": sec,
             "hosted_problem": _hosted_problem(),
             "hosted_key_status": _hosted_key_status(hs),
             "hosted_repo_guess": "" if hs.get("on") else hosted.detect_repo(_APP_DIR, session.get("github_user", "")),
@@ -962,7 +970,8 @@ def _hosted_settings_context() -> dict:
         }
     except Exception:  # noqa: BLE001 - Settings must render regardless
         logger.exception("hosted: settings card data failed")
-        return {"hosted": {}, "hosted_problem": "The hosted site's settings couldn't be read (see the Debug log).",
+        return {"hosted": {}, "hosted_secret": {},
+                "hosted_problem": "The hosted site's settings couldn't be read (see the Debug log).",
                 "hosted_key_status": "", "hosted_repo_guess": "", "hosted_actions_url": "",
                 "hosted_secret_name": "REPODOCTOR_HOSTED"}
 
@@ -2571,7 +2580,7 @@ def _hosted_views(client, scan: dict, owner_login: str) -> dict:
     sessions_ms = int((time.monotonic() - t0) * 1000)
 
     t1 = time.monotonic()
-    picked, quiet = hosted.packet_repos(all_repos)
+    picked, quiet, over_limit = hosted.packet_repos(all_repos)
     items_by: dict[str, list] = {}
     for i in cached.get("items") or []:
         items_by.setdefault(f"{i.get('owner')}/{i.get('repo')}", []).append(i)
@@ -2616,10 +2625,11 @@ def _hosted_views(client, scan: dict, owner_login: str) -> dict:
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
     done = [e for e in entries if e]
-    out["projects"] = {"items": done, "quiet": quiet, "days": hosted.PACKET_MAX_AGE_DAYS}
+    out["projects"] = {"items": done, "quiet": quiet, "more": over_limit, "days": hosted.PACKET_MAX_AGE_DAYS,
+                       "limit": hosted.PACKET_LIMIT}
     out["counts"].update(packets=len(done), packet_errors=packet_errors, quiet_projects=quiet)
     hosted.log_event("views", sessions=len(session_list or []), sessions_failed=len(failed_sessions),
-                     packets=len(done), packet_errors=packet_errors, quiet=quiet,
+                     packets=len(done), packet_errors=packet_errors, quiet=quiet, over_limit=over_limit,
                      sessions_ms=sessions_ms, packets_ms=int((time.monotonic() - t1) * 1000))
     return out
 
@@ -3063,6 +3073,10 @@ def _snapshot_setup_locked():
                               replaced=replace_reason or None, token_changed=token != old_token,
                               passphrase_changed=pass_changed, account_known=bool(account),
                               same_account=bool(account) and account == old_account)
+    if created or pass_changed:
+        # Before publishing anything new: GitHub's key still names the old
+        # site and passphrase, so pause its rebuilds until it has the new one.
+        _hosted_pause_for_new_key("new_passphrase" if pass_changed else "new_site")
     if _scan_results:
         _snapshot_publish_now(_scan_results, old=(old_token, old_account) if old_token else None)
     else:
@@ -3116,6 +3130,7 @@ def snapshot_recreate():
                        name=site.get("name", ""), url=_snapshot_site_url(site),
                        admin_url=site.get("admin_url", ""), set_up_at=now, last_error="")
         models.log_snapshot_event("recreate", site_id=site["site_id"])
+        _hosted_pause_for_new_key("site_recreated")
         if _scan_results:
             _snapshot_publish_now(_scan_results)
         else:
@@ -3495,10 +3510,72 @@ def _hosted_after_publish() -> None:
     note = _hosted_sync_notes("publish")
     if note:
         _snap_flash(*note)
-    if _hosted_key_status(hs) == "changed":
+    if _hosted_key_status(hs) == "changed" and not hosted.get_settings().get("paused_for_key"):
         _snap_flash("Your hosted site's setup key changed (new passphrase, token or site). In Hosted site "
                     "below, SHOW SETUP KEY and replace the REPODOCTOR_HOSTED secret on GitHub, or GitHub's "
                     "rebuilds will fail.", "warning")
+
+
+def _hosted_pause_for_new_key(reason: str) -> None:
+    """The phone site or its passphrase just changed. GitHub's setup key
+    still names the OLD site and passphrase, so its next rebuild would put
+    fresh data there, under a passphrase the owner just retired. Pause
+    GitHub's schedule now; RUN NOW turns it back on once GitHub has the new
+    key (it checks). Flashes into the Phone snapshot card."""
+    import hosted
+    hs = hosted.get_settings()
+    if not hs.get("on"):
+        return
+    try:
+        _hosted_actions(hs["repo"]).disable()
+    except hosted.HostedError as e:
+        hosted.log_event("pause_for_key_error", reason=reason, status=e.status, kind=e.kind)
+        _snap_flash(f"Your hosted site still has the old passphrase or site, and RepoDoctor couldn't pause "
+                    f"GitHub's rebuilds ({e.message}) Turn them off on the Actions tab now: "
+                    f"{hosted.actions_url(hs['repo'])} Then in Hosted site below, SHOW SETUP KEY, replace the "
+                    f"{hosted.SECRET_NAME} secret on GitHub, and RUN NOW.", "warning")
+        return
+    hosted.update_settings(paused_for_key=True)
+    hosted.log_event("paused_for_key", reason=reason)
+    _snap_flash("GitHub's rebuilds of your hosted site are paused: GitHub still has the old passphrase and "
+                f"site. In Hosted site below, SHOW SETUP KEY, replace the {hosted.SECRET_NAME} secret on "
+                "GitHub, then RUN NOW to turn them back on.", "warning")
+
+
+def _hosted_record_key_shown(key: str) -> None:
+    """The owner was just shown `key`. key_changed_at marks when a NEW key
+    was first shown: GitHub's secret must be saved after that to be it."""
+    import hosted
+    hs = hosted.get_settings()
+    fp, now = hosted.key_fingerprint(key), _hosted_now()
+    changes = {"key_fp": fp, "key_shown_at": now}
+    if fp != hs.get("key_fp") or not hs.get("key_changed_at"):
+        changes["key_changed_at"] = now
+    hosted.update_settings(**changes)
+
+
+_SECRET_MESSAGES = {
+    "missing": ("GitHub doesn't have your setup key yet, so its rebuilds build nothing. Open Show the setup key "
+                "again below, paste it into GitHub as {name}, then RUN NOW."),
+    "stale": ("GitHub still has an older setup key, saved before your passphrase, token or site changed. Open "
+              "Show the setup key again below, replace the {name} secret on GitHub, then RUN NOW."),
+}
+
+
+def _hosted_secret_check(actions, hs: dict) -> dict:
+    """Ask GitHub whether it holds the current setup key (by when the secret
+    was saved; GitHub never gives out its value). Saved to settings by the
+    caller. state: ok / missing / stale / unknown (couldn't ask: proceed)."""
+    import hosted
+    try:
+        info = actions.secret_info()
+    except hosted.HostedError as e:
+        hosted.log_event("secret_check_error", status=e.status, kind=e.kind)
+        info = None
+    state = hosted.secret_state(info, hs.get("key_changed_at") or hs.get("key_shown_at") or "")
+    hosted.log_event("secret_check", state=state, scope=(info or {}).get("scope", ""))
+    return {"state": state, "scope": (info or {}).get("scope", ""), "updated_at": (info or {}).get("updated_at", ""),
+            "checked_at": _hosted_now()}
 
 
 def _hosted_page(template: str, **ctx) -> Response:
@@ -3514,9 +3591,13 @@ def _hosted_page(template: str, **ctx) -> Response:
 
 def _hosted_key_page(key: str, repo: str, first: bool = False) -> Response:
     import hosted
+    hs = hosted.get_settings()
+    in_env = hs.get("secret_target") == "environment"
     return _hosted_page("hosted_key.html", setup_key=key, repo=repo, first=first,
                         secret_name=hosted.SECRET_NAME, new_secret_url=hosted.new_secret_url(repo),
-                        secrets_url=hosted.secrets_page_url(repo), actions_url=hosted.actions_url(repo))
+                        secrets_url=hosted.secrets_page_url(repo), actions_url=hosted.actions_url(repo),
+                        in_env=in_env, env_name=hosted.ENVIRONMENT,
+                        env_url=hosted.environment_url(repo, hs.get("env_id")))
 
 
 def _hosted_password_ok() -> bool:
@@ -3558,6 +3639,17 @@ def _hosted_turn_on_locked():
         hosted.log_event("turn_on_error", step="github", status=e.status, kind=e.kind)
         _hosted_flash(f"{e.message} Nothing was changed.", "error")
         return _hosted_back()
+    # Only runs from the default branch may read the key: it goes into the
+    # hosted-site environment, limited to that branch. Where GitHub won't
+    # make one (e.g. a private repo on a free plan), a repo secret works too.
+    env_id, secret_target, env_note = None, "environment", ""
+    try:
+        env_id = actions.ensure_environment(branch)["id"]
+    except hosted.HostedError as e:
+        hosted.log_event("turn_on_warning", step="environment", status=e.status, kind=e.kind)
+        secret_target = "repo"
+        env_note = ("GitHub wouldn't make the hosted-site environment that limits the key to your main branch "
+                    f"({e.message}) The key goes in as a repository secret instead; it works the same.")
     hs = hosted.get_settings()
     client = nf.NetlifyClient(secrets_now["netlify_token"], log_event=hosted.log_event)
     site, created = None, False
@@ -3591,7 +3683,9 @@ def _hosted_turn_on_locked():
         _hosted_flash(f"Couldn't make the setup key: {e}", "error")
         return _hosted_back()
     enable_note = ""
-    if wf.get("state") != "active":
+    # While paused for a new key, RUN NOW turns the schedule back on (after
+    # checking GitHub has the new key), not TURN ON.
+    if wf.get("state") != "active" and not hs.get("paused_for_key"):
         try:
             actions.enable()
         except hosted.HostedError as e:
@@ -3600,18 +3694,27 @@ def _hosted_turn_on_locked():
                            f"({e.message}) Turn it on from the Actions tab: {hosted.actions_url(repo)}")
     now = _hosted_now()
     fp = hosted.key_fingerprint(key)
-    hosted.save_settings({
+    same = hs.get("on") and hs.get("repo") == repo
+    new = {
         "on": True, "repo": repo, "branch": branch, "state_site_id": site["site_id"],
         "state_url": hosted.state_url(url), "state_admin_url": site.get("admin_url", ""),
         "turned_on_at": hs.get("turned_on_at") if hs.get("on") else now,
         "key_fp": fp, "key_shown_at": now,
+        "key_changed_at": hs.get("key_changed_at") if same and fp == hs.get("key_fp") and hs.get("key_changed_at")
+        else now,
+        "env_id": env_id, "secret_target": secret_target,
         "notes_synced_at": now, "notes_digest": notes["digest"], "notes_key_fp": fp, "notes_bytes": notes["bytes"],
-        "last_check": hs.get("last_check") if hs.get("repo") == repo else None,
-    })
+    }
+    for keep in ("last_check", "secret", "paused_for_key", "last_run_requested_at"):
+        if same and hs.get(keep) is not None:
+            new[keep] = hs[keep]
+    hosted.save_settings({k: v for k, v in new.items() if v is not None})
     hosted.log_event("turn_on", created_notes_site=created, workflow_state=wf.get("state"),
-                     notes_bytes=notes["bytes"], trackers=notes["trackers"], branch=branch)
-    if enable_note:
-        _hosted_flash(enable_note, "warning")
+                     notes_bytes=notes["bytes"], trackers=notes["trackers"], branch=branch,
+                     secret_target=secret_target)
+    for note in (env_note, enable_note):
+        if note:
+            _hosted_flash(note, "warning")
     return _hosted_key_page(key, repo, first=True)
 
 
@@ -3637,7 +3740,7 @@ def hosted_key():
         except ValueError as e:
             _hosted_flash(f"Couldn't make the setup key: {e}", "error")
             return _hosted_back()
-        hosted.update_settings(key_fp=hosted.key_fingerprint(key), key_shown_at=_hosted_now())
+        _hosted_record_key_shown(key)
         hosted.log_event("key_shown")
         # GitHub is about to get this key: the notes must open with it.
         note = _hosted_sync_notes("key_shown")
@@ -3660,13 +3763,29 @@ def hosted_run():
         if problem:
             _hosted_flash(problem, "error")
             return _hosted_back()
-        note = _hosted_sync_notes("run_now")
+        if _hosted_key_status(hs) == "changed":
+            # GitHub's key names the old passphrase / site / token: a run
+            # now would use it. Nothing is started until it's replaced.
+            hosted.log_event("run_now_refused", why="key_changed")
+            _hosted_flash("Your setup key changed (new passphrase, token or site) since GitHub got it, so a run "
+                          "now would use the old one. Open Show the setup key again below, replace the "
+                          f"{hosted.SECRET_NAME} secret on GitHub, then RUN NOW.", "error")
+            return _hosted_back()
+        # Always upload on RUN NOW: the copy on Netlify may be gone even when
+        # the notes here haven't changed (it's the one way to repair that).
+        note = _hosted_sync_notes("run_now", force=True)
         if note:
             _hosted_flash(*note)
         actions = _hosted_actions(hs["repo"])
+        secret = _hosted_secret_check(actions, hs)
+        hosted.update_settings(secret=secret)
+        if secret["state"] in _SECRET_MESSAGES:
+            hosted.log_event("run_now_refused", why="secret_" + secret["state"])
+            _hosted_flash(_SECRET_MESSAGES[secret["state"]].format(name=hosted.SECRET_NAME), "error")
+            return _hosted_back()
         try:
             wf = actions.workflow()
-            if wf.get("state") != "active":  # paused by GitHub (60 quiet days) or by hand
+            if wf.get("state") != "active":  # paused for a new key, by GitHub (60 quiet days) or by hand
                 actions.enable()
                 hosted.log_event("workflow_enabled", was=wf.get("state"))
             branch = actions.default_branch()
@@ -3675,14 +3794,10 @@ def hosted_run():
             hosted.log_event("run_now_error", status=e.status, kind=e.kind)
             _hosted_flash(f"GitHub didn't start the rebuild: {e.message}", "error")
             return _hosted_back()
-        hosted.update_settings(last_run_requested_at=_hosted_now(), branch=branch)
+        hosted.update_settings(last_run_requested_at=_hosted_now(), branch=branch, paused_for_key=None)
         hosted.log_event("run_now", branch=branch)
-        msg = ("GitHub is rebuilding your hosted site. It takes about 3 to 5 minutes; then press CHECK to see "
-               "how it went.")
-        if _hosted_key_status(hs) == "changed":
-            msg += (" Your setup key changed since you put it in GitHub, so this run uses the old one: SHOW "
-                    "SETUP KEY and replace the secret first.")
-        _hosted_flash(msg, "success")
+        _hosted_flash("GitHub is rebuilding your hosted site. It takes about 3 to 5 minutes; then press CHECK "
+                      "to see how it went.", "success")
     return _hosted_back()
 
 
@@ -3712,21 +3827,42 @@ def hosted_check():
     try:
         wf = actions.workflow()
         runs = actions.runs(5)
+        # A real build always leaves its sealed log. A "successful" run
+        # without one built nothing (no setup key in GitHub).
+        built = True
+        if runs and hosted.describe_run(runs[0])["tone"] == "good" and runs[0].get("id"):
+            built = actions.run_artifact(runs[0]["id"]) is not None
     except hosted.HostedError as e:
         hosted.log_event("check_error", status=e.status, kind=e.kind)
         _hosted_flash(f"Couldn't check with GitHub: {e.message}", "error")
         return _hosted_back()
+    secret = _hosted_secret_check(actions, hs)
     rows = [_hosted_run_row(r) for r in runs[:3]]
+    if rows and not built:
+        rows[0] = {**rows[0], "label": "Built nothing (no setup key)", "tone": "bad"}
     with _snapshot_op_lock:
+        now_hs = hosted.get_settings()  # TURN OFF / TAKE DOWN may have run meanwhile
+        if not now_hs.get("on") or now_hs.get("repo") != hs["repo"]:
+            hosted.log_event("check_discarded", why="turned_off_meanwhile")
+            return _hosted_back()
         hosted.update_settings(last_check={"at": _hosted_now(), "runs": rows,
-                                           "workflow_state": wf.get("state", "")})
+                                           "workflow_state": wf.get("state", "")}, secret=secret)
+        paused_for_key = bool(now_hs.get("paused_for_key"))
     hosted.log_event("check", runs=len(runs), latest=rows[0]["label"] if rows else "none",
-                     workflow_state=wf.get("state", ""))
-    if wf.get("state") and wf["state"] != "active":
+                     workflow_state=wf.get("state", ""), built=built)
+    if secret["state"] in _SECRET_MESSAGES:
+        _hosted_flash(_SECRET_MESSAGES[secret["state"]].format(name=hosted.SECRET_NAME), "warning")
+    if paused_for_key:
+        _hosted_flash("GitHub's rebuilds are paused until GitHub has your new setup key (your passphrase or site "
+                      "changed). RUN NOW turns them back on once it does.", "warning")
+    elif wf.get("state") and wf["state"] != "active":
         _hosted_flash("GitHub has paused the automatic rebuilds (it does this after 60 days without activity "
                       "in the repo, or someone turned them off). RUN NOW turns them back on.", "warning")
     if not rows:
         _hosted_flash("GitHub hasn't run the hosted-site workflow yet. Press RUN NOW.", "info")
+    elif not built:
+        _hosted_flash(f"The latest rebuild (#{rows[0]['number']}) finished without building anything, because "
+                      f"GitHub had no {hosted.SECRET_NAME} secret then. Once it's in, RUN NOW.", "error")
     elif rows[0]["tone"] == "good":
         _hosted_flash(f"The latest rebuild (#{rows[0]['number']}) succeeded: your hosted site is up to date.",
                       "success")
@@ -3761,12 +3897,10 @@ def hosted_log():
         hosted.log_event("log_error", status=e.status, kind=e.kind)
         _hosted_flash(e.message, "error")
         return _hosted_back()
-    run_id = got.get("run_id")
-    run_url = (f"https://github.com/{hs['repo']}/actions/runs/{run_id}"
-               if isinstance(run_id, int) and not isinstance(run_id, bool) else hosted.actions_url(hs["repo"]))
-    hosted.log_event("log_viewed", chars=len(got["text"]))
+    hosted.log_event("log_viewed", chars=len(got["text"]), run_number=got.get("run_number"))
     return _hosted_page("hosted_log.html", log_text=got["text"], created_at=got.get("created_at") or "",
-                        run_url=run_url)
+                        run_url=got.get("run_url") or hosted.actions_url(hs["repo"]),
+                        run_number=got.get("run_number"))
 
 
 def _hosted_shutdown(hs: dict, secrets_now: dict | None) -> list[tuple[str, str]]:

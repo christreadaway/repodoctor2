@@ -12,7 +12,19 @@ RepoDoctor2 is a Flask web app that visualizes all your GitHub repos: branch cou
 
 ---
 
-## Latest — Session 25 (2026-11-09)
+## Latest — Session 26 (2026-12-06)
+
+- **Hosted site (Settings → Hosted site), on top of the Mac app.** Netlify can't run Python, so GitHub Actions runs this same app headless from the `repodoctor2` repo about every two hours (and on RUN NOW), reads every repo, and publishes the passphrase-encrypted phone copy to the same Netlify link. Your phone stays current with the Mac switched off. Read-only; editing stays on the Mac.
+- **More on the phone copy** (from GitHub or from PUBLISH NOW on the Mac): Left off (Claude Code sessions from the last 14 days with AI recaps), In flight, Projects with a Resume packet for each project pushed in the last 60 days (up to 20), and Status (when and how it was built, plus the decrypted build log with COPY FOR CLAUDE CODE).
+- **Your notes travel encrypted.** Tags and groups, trackers, AI summaries and recaps, and excluded repos sync from the Mac to a second, ciphertext-only Netlify site after each scan and publish, and on every RUN NOW.
+- **One secret, locked to `main`.** TURN ON makes a setup key (`REPODOCTOR_HOSTED`) and a `hosted-site` GitHub environment that only the default branch can read. RUN NOW checks GitHub has the CURRENT key (by when the secret was saved) before it starts anything. A new passphrase or phone site pauses GitHub's rebuilds until GitHub has the new key, so fresh data never goes out under a retired passphrase.
+- **Public repo, private log.** GitHub's public run log shows only step names and counts. The detailed log is sealed with your passphrase, kept per run, and opened on the Mac (VIEW BUILD LOG) or the phone (Status). CHECK spots a green run that built nothing (no key in GitHub). The job installs only exact, hash-checked packages (`requirements-hosted.txt`). The Mac's side logs every step to `data/logs/hosted.log` (never a token or passphrase).
+- **Fresh-eyes review (1 high, 3 medium, 3 low), every finding fixed with a test:** a passphrase change let GitHub keep refreshing the old site; the secret was readable from any branch and the job installed unpinned packages; the Mac couldn't tell why a run failed (green with no key, a missing log sent you in a loop, or an older run's log was shown); RUN NOW never re-sent notes that went missing; a GitHub outage was blamed on your token and a dropped download failed the whole build; a CHECK racing TURN OFF recreated settings; recent projects past the 20-packet limit were called "quiet". Browser testing also caught RUN NOW on the key page being refused (a referrer setting made the browser send `Origin: null`).
+- **Tests: 1,141 passing** (was 1,072). New: `test_hosted.py` (43, incl. headless end-to-end builds with GitHub down, a bad key, dropped downloads) and `test_hosted_routes.py` (26). Chromium at 375px and 1280px: every hosted view, the Settings card and the key page, with no console errors and no horizontal scroll.
+
+---
+
+## Session 25 (2026-11-09)
 
 - **Phone snapshot (Settings → Phone snapshot).** A read-only copy of Do next, Weekly review, What changed (Week / Month / Quarter / YTD) and Portfolio with health grades, published to a free Netlify site so you can read it on your phone. The Mac encrypts it (AES-256-GCM, key from your passphrase via PBKDF2 600k) before it leaves; Netlify only stores scrambled text and the phone's browser unlocks it. Only the build time is readable. A hash-pinned security policy lets nothing but the unlock script run.
 - **Setup in Settings:** paste a Netlify personal access token, pick a passphrase (12+, or SUGGEST), enter the app password, SET UP & PUBLISH, then scan the QR code in the card with your phone (or COPY LINK). After that: PUBLISH NOW, PREVIEW (try the exact page locally), TAKE DOWN (deletes the site, forgets the token). **PUBLISH TO PHONE** on Weekly review for the Monday routine.
@@ -241,7 +253,7 @@ Nothing actively in progress. All Session 15 work (Chat Briefing screen + 15b re
 
 ## What's Broken / Known Issues
 
-- **Netlify serverless port is behind Flask and its hosted deployment is decommissioned (2026-07-23).** The code stays in `netlify/` for reference; local Flask is the supported path. Since Session 25 the phone gets an encrypted read-only snapshot instead (Settings → Phone snapshot), which needs none of that port.
+- **Netlify serverless port is behind Flask and its hosted deployment is decommissioned (2026-07-23).** The code stays in `netlify/` for reference; local Flask is the supported path. Since Session 25 the phone gets an encrypted read-only snapshot instead (Settings → Phone snapshot), which needs none of that port; since Session 26 GitHub Actions can rebuild it every two hours with the Mac off (Settings → Hosted site).
 - **Truncated git trees.** Very large repos can have a truncated tree response; a warning is logged and some deep files may be missed.
 - **Scan API volume.** `/languages` per repo doubles API calls vs. the original scan; since Session 24 the scan runs 8 repos at a time, so wall time is much lower.
 - **Stats first-load latency.** The first Stats visit after a scan (or after the hourly cache expires) reads every repo back 90 days; YTD later in the year widens that once. Expect 5-30 seconds on a big account (more for long custom ranges); the page says it's reading. Presets inside the cached window are instant.
@@ -261,13 +273,14 @@ Nothing actively in progress. All Session 15 work (Chat Briefing screen + 15b re
 ## Next Steps (in priority order)
 
 1. **Run locally on each machine — one command.** Paste the block from `README.md` / `RUN_LOCAL.md`: Windows uses `.\start.ps1`, Mac uses `./start.command`. It clones if the repo is missing, otherwise pulls `main` and launches — the same command works on a brand-new computer or an old one.
-2. **Generate chat briefs across the portfolio.** Briefing tab → GENERATE BRIEFS, watch the per-repo progress, then COPY FOR CLAUDE CHAT and paste into a Claude chat session.
-3. **Try the tracker against a real repo.** Click Tracker in the nav, pick a repo (e.g. parentpoint, catholicevents), click GENERATE TRACKER. Verify the eight tabs populate and the next-actions prompts copy cleanly into Claude Code.
-4. **Generate trackers across the portfolio** to seed the load-bearing IDs. Re-generations from this point on will preserve those IDs.
-5. ~~Wire tracker `next_actions` into What's Next~~ — DONE (Session 24): Do next ranks P0/P1 tracker actions with In Flight work and planned steps.
-6. **(Superseded) Netlify port.** Replaced for phone use by the encrypted Phone snapshot (Session 25); only revisit a full hosted app if you need to change things from the phone. Would need the April/May features ported (auth-error handling, Stats with group filter + rollup, What's Next, groups persistence, recursive search, Size column, refreshed nav, recent-updated sort, business-spec aliasing, unassigned-projects list) plus env vars re-added in Netlify. Tracker stays Flask-only by design.
-7. ~~Parallelize initial scan~~ — DONE (Session 24): 8 repos at a time, identical output.
-8. ~~Verify Anthropic key at login~~ — DONE (Session 24): checked at login and in Settings (Update Anthropic key + CHECK KEY).
+2. **Turn on the hosted site (Session 26).** Merge `claude/fervent-tesla-2deufw` into `main` on GitHub, pull, launch. Settings → Hosted site → app password → TURN ON → COPY KEY → open the `hosted-site` environment link → Add environment secret `REPODOCTOR_HOSTED` → paste → Add secret → back in RepoDoctor, RUN NOW → CHECK about five minutes later.
+3. **Generate chat briefs across the portfolio.** Briefing tab → GENERATE BRIEFS, watch the per-repo progress, then COPY FOR CLAUDE CHAT and paste into a Claude chat session.
+4. **Try the tracker against a real repo.** Click Tracker in the nav, pick a repo (e.g. parentpoint, catholicevents), click GENERATE TRACKER. Verify the eight tabs populate and the next-actions prompts copy cleanly into Claude Code.
+5. **Generate trackers across the portfolio** to seed the load-bearing IDs. Re-generations from this point on will preserve those IDs.
+6. ~~Wire tracker `next_actions` into What's Next~~ — DONE (Session 24): Do next ranks P0/P1 tracker actions with In Flight work and planned steps.
+7. **(Superseded) Netlify port.** Replaced for phone use by the encrypted Phone snapshot (Session 25) and the GitHub-built hosted copy (Session 26); only revisit a full hosted app if you need to change things from the phone. Would need the April/May features ported (auth-error handling, Stats with group filter + rollup, What's Next, groups persistence, recursive search, Size column, refreshed nav, recent-updated sort, business-spec aliasing, unassigned-projects list) plus env vars re-added in Netlify. Tracker stays Flask-only by design.
+8. ~~Parallelize initial scan~~ — DONE (Session 24): 8 repos at a time, identical output.
+9. ~~Verify Anthropic key at login~~ — DONE (Session 24): checked at login and in Settings (Update Anthropic key + CHECK KEY).
 
 ---
 
@@ -281,7 +294,8 @@ Nothing actively in progress. All Session 15 work (Chat Briefing screen + 15b re
 | Security | Fernet + PBKDF2; SameSite=Lax + HttpOnly cookie; debug off by default | — (relies on environment) |
 | Storage | Local JSON in `config/`, `data/`, and `~/.repodoctor/` | Ephemeral per-invocation |
 | Frontend | Jinja2 templates + retro terminal CSS | EJS-style views + same CSS |
-| Tests | `pytest` (223 passing) | — |
+| Tests | `pytest` (1,141 passing) | — |
+| Hosted copy (Session 26) | GitHub Actions runs `hosted_build.py` (Python 3.12, hash-locked `requirements-hosted.txt`) and publishes the encrypted snapshot to Netlify | — |
 
 ---
 
@@ -289,6 +303,6 @@ Nothing actively in progress. All Session 15 work (Chat Briefing screen + 15b re
 
 - Start: paste the one-command block from `README.md` (or run `./start.command` on Mac / `.\start.ps1` on Windows). Direct: `cd ~/repodoctor2 && python3 app.py` (runs on `http://127.0.0.1:5001`). Set `REPODOCTOR_DEBUG=1` to turn Flask debug mode on (off by default).
 - Netlify build artifacts: `netlify_functions/` (gitignored)
-- **User data (survives codebase wipes):** `~/.repodoctor/groups.json`
+- **User data (survives codebase wipes):** `~/.repodoctor/groups.json`, `~/.repodoctor/hosted.json` (hosted-site settings: repo, notes site, key fingerprint, last CHECK; never a token or passphrase)
 - User data in repo (all gitignored, do not survive a fresh clone): `config/credentials.enc`, `config/groups.json` (legacy), `data/scan_history.json`, `data/analysis_cache.json`, `data/action_log.json`, `data/project_summaries.json`, `data/specs/`
 - Session logs: `SESSION_NOTES.md` (append new entries at top)

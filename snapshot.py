@@ -966,8 +966,8 @@ def _projects_view(value) -> dict:
         if v and v["id"] not in seen:
             seen.add(v["id"])
             items.append(v)
-    return {"present": present, "items": items, "quiet": _n(pj.get("quiet")),
-            "days": _n(pj.get("days"))}
+    return {"present": present, "items": items, "quiet": _n(pj.get("quiet")), "more": _n(pj.get("more")),
+            "days": _n(pj.get("days")), "limit": _n(pj.get("limit"))}
 
 
 _BUILT_BY = {"github": "GitHub", "mac": "RepoDoctor on your Mac"}

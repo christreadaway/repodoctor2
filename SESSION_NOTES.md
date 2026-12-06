@@ -1,11 +1,56 @@
 # REPODOCTOR2 - Session History & Project Status
 
 **Repository:** `repodoctor2`
-**Total Sessions Logged:** 25
-**Date Range:** 2025-02-14 to 2026-11-09
-**Last Updated:** 2026-11-09 (Session 25)
+**Total Sessions Logged:** 26
+**Date Range:** 2025-02-14 to 2026-12-06
+**Last Updated:** 2026-12-06 (Session 26)
 
 This file contains a complete history of Claude Code sessions for this repository and current project status. Sessions are listed in reverse chronological order (most recent first).
+
+---
+
+## Session 26 — 2026-12-06 (Hosted site: GitHub keeps the phone copy fresh with the Mac off)
+
+Branch: `claude/fervent-tesla-2deufw`. Asked "is this deployed on Netlify so I can see where I am on all projects and where I left off?", then "I'd really like this to be Netlify deployed", then "rebuild this as a hosted version" and, mid-build, "give me that option ALSO". Read as: keep the Mac app exactly as it is AND add a hosted version on top, from one codebase.
+
+### Decisions
+- **Netlify can't run this app** (Python, 30-90 s scans, local files), so the Python runs on **GitHub Actions** instead: `hosted_build.py` runs the real app headless every ~2 hours and on demand, and publishes the same passphrase-encrypted snapshot to the phone snapshot's Netlify site. Same link, same passphrase, no new hosting account, free.
+- **Read-only.** Editing (tags, trackers, AI generation) stays on the Mac; the Mac syncs those notes, encrypted, to a second ciphertext-only Netlify site (`state.bin`) that the build reads.
+- **More on the phone copy:** Left off (Claude Code sessions from the last 14 days, with AI recaps), In flight, Projects with a Resume packet for each project pushed in the last 60 days (up to 20), Status (build time, how it was built, decrypted build log). The Mac's PUBLISH NOW builds the same views.
+- **One GitHub secret** (`REPODOCTOR_HOSTED`, an `rdh1.` setup key made in Settings → Hosted site) holding the GitHub token, Netlify token, passphrase and site ids. It lives in a `hosted-site` **environment limited to the default branch**, so a workflow on another branch can't read it; a repository secret is the fallback where GitHub won't make environments.
+- **The repo is public, so its Actions logs are too.** `hosted_build.py` prints only fixed step names and counts; the detailed log is sealed with the passphrase (zlib + AES-256-GCM), uploaded per run as the `hosted-log` artifact, and opened on the Mac (VIEW BUILD LOG) or the phone (Status).
+- **The job installs only exact, hash-checked packages** (`requirements-hosted.txt`, compiled for Python 3.12 x86_64 Linux, `--require-hashes`), never a fresh release, because it holds the tokens.
+- **The Mac knows whether GitHub has the current key** without ever reading it: it compares when the secret was saved with when the current key was first shown (60 s clock slack). RUN NOW refuses a missing or older key; a new passphrase or phone site pauses GitHub's schedule until the new key is in.
+
+### What we built
+- `hosted.py`: setup key, seal/unseal, notes export/import and sync, which projects get packets, the Actions API (workflow, enable/disable, dispatch, environment + branch rule, secret metadata, runs, per-run log artifact), settings in `~/.repodoctor/hosted.json` (never a secret).
+- `hosted_build.py`: the headless build (scan, In flight, sessions, packets, notes, publish), with fixed public messages and the sealed log; a RUN NOW without the secret fails loudly, a scheduled one exits quietly.
+- `.github/workflows/hosted-site.yml`: schedule `17 */2 * * *` + workflow_dispatch, `contents: read`, the `hosted-site` environment, one concurrency group, actions pinned to current majors (checked).
+- Settings → Hosted site: TURN ON, the setup key page (COPY KEY, COPY NAME, environment link, RUN NOW), RUN NOW, CHECK, VIEW BUILD LOG, SHOW SETUP KEY, TURN OFF; snapshot TAKE DOWN turns it off too; notes sync after each scan and publish.
+- Snapshot renderer: the four new views, tab nav, Resume packets with COPY PACKET.
+- Logging: the Mac side to `data/logs/hosted.log` (JSON lines, never a secret), the build to the sealed per-run log; both have COPY FOR CLAUDE CODE.
+
+### Fresh-eyes review (agent): 1 high, 3 medium, 3 low, all fixed with tests
+- **High:** a passphrase change didn't stop GitHub refreshing the OLD site under the retired passphrase. Now a new passphrase or site pauses GitHub's schedule (`paused_for_key`) before anything is published; RUN NOW turns it back on only after GitHub has the new key.
+- **Medium:** the secret was readable from any branch, and the job re-resolved unpinned packages every 2 hours. Now a branch-limited environment and hash-locked packages.
+- **Medium:** the Mac couldn't tell why a run failed. A scheduled run with no key looked green; VIEW BUILD LOG either looped ("no log yet, RUN NOW") or showed an older run's log. Now the log is always the newest finished run's own; a run without one says why and links its public log; CHECK marks a green run with no log "Built nothing (no setup key)"; RUN NOW and CHECK read the secret's saved time.
+- **Medium:** RUN NOW never re-sent notes that went missing on Netlify. It always re-sends now.
+- **Low:** a GitHub outage at the sign-in check was blamed on the token (only a 401 is now); a connection dropped mid-download failed the whole build (now it builds without notes); a CHECK racing TURN OFF recreated the settings file (now re-checked under the lock); recent projects past the 20-packet limit were called "quiet" (now counted separately).
+- **Found in the browser:** RUN NOW on the key page was refused, because `Referrer-Policy: no-referrer` makes the browser send `Origin: null`, which the app's cross-site guard rejects. Now `same-origin`, with a regression test.
+
+### Tests
+**1,141 passing, 472 subtests** (was 1,072):
+- `test_hosted.py` (43): setup key, sealing, notes sync, packet selection, the Actions API (per-run logs, environment, secret freshness), headless end-to-end builds through `tests/hosted_e2e_runner.py` (no notes, no key on a schedule vs on RUN NOW, a cut-off key, token rejected, GitHub down, notes dropped mid-download, phone site gone, a scan crash, dry run), and guards that the lock file covers every runtime package with hashes and the workflow keeps its safety settings.
+- `test_hosted_routes.py` (26): every Settings action, the environment and repository-secret paths, refusals for a missing / older / changed key, the pause on a new passphrase or recreated site, CHECK's "built nothing" and its race, the build log page (no run, no log, expired, older passphrase).
+- Chromium at 375px and 1280px: every hosted view on the phone page, the Settings card and the key page (COPY KEY copies the key, RUN NOW posts); no console errors, no horizontal scroll.
+- The hash-locked install was run for real on Python 3.12.
+- Not run here: `sfw` and `pip-audit` aren't available in this container. No new packages were added to the app.
+
+### Next Steps
+1. Merge `claude/fervent-tesla-2deufw` into `main` on GitHub (the workflow has to be on `main` for TURN ON to find it), then pull and launch the Mac app as usual.
+2. Settings → Hosted site: app password → TURN ON. On the next page: COPY KEY → open your `hosted-site` environment → Add environment secret → name `REPODOCTOR_HOSTED` → paste → Add secret. Back in RepoDoctor: RUN NOW, then CHECK about five minutes later.
+3. If you ever change the phone snapshot passphrase: SHOW SETUP KEY → replace the secret on GitHub → RUN NOW.
+4. On your Mac, run `pip-audit` against `requirements-hosted.txt` now and then (checks the locked versions for known CVEs).
 
 ---
 
