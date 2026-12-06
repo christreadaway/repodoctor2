@@ -1,14 +1,14 @@
 # RepoDoctor2 — Project Status
 
-**Last Updated:** 2026-11-09 (Session 25 — Phone snapshot: encrypted read-only copy on Netlify)
-**Current Branch:** `claude/sweet-fermi-yt1v9m` (Session 25, not yet on `main`; Sessions 23-24 are on `main`)
+**Last Updated:** 2026-12-06 (Session 26 — Hosted site: GitHub keeps the phone copy fresh)
+**Current Branch:** `claude/fervent-tesla-2deufw` (Session 26, not yet on `main`; Sessions 23-25 are on `main`)
 **Overall Progress:** ~97%
 
 ---
 
 ## Snapshot
 
-RepoDoctor2 is a Flask web app that visualizes all your GitHub repos: branch counts, required-spec-file presence, code size, AI-generated project summaries, named groups for filtering, a **Stats** view that shows what changed across every repo for Week / Month / Quarter / YTD or any custom date range (KPI tiles, a commits timeline, per-repo cards with merged PRs and commits, plus Commits / Code Size bar charts aggregatable by group), an aggregated What's Next view, a per-repo Codebase Tracker, a Chat Briefing screen that composes a single portfolio document for pasting into a Claude chat session, a **Yesterday** screen that reconstructs what you were doing across every repo (broken out by session, with a where-you-left-off call), a **Docs Explorer** for reading each repo's Markdown files in the browser, a **Repo Selector** for ticking any repos (personal, private, public, and organization repos) and copying a clean three-sentence summary sheet into another document, an **In Flight** view of every unmerged branch and open PR across all repos, a **Resume** packet per project for context switching, and a **Components** inventory of reusable infrastructure across repos. **Runs locally as a Flask app — this is the supported way to use it.** A Node.js/Netlify serverless port still lives in `netlify/` for reference, but the hosted deployment was decommissioned on 2026-07-23.
+RepoDoctor2 is a Flask web app that visualizes all your GitHub repos: branch counts, required-spec-file presence, code size, AI-generated project summaries, named groups for filtering, a **Stats** view that shows what changed across every repo for Week / Month / Quarter / YTD or any custom date range (KPI tiles, a commits timeline, per-repo cards with merged PRs and commits, plus Commits / Code Size bar charts aggregatable by group), an aggregated What's Next view, a per-repo Codebase Tracker, a Chat Briefing screen that composes a single portfolio document for pasting into a Claude chat session, a **Yesterday** screen that reconstructs what you were doing across every repo (broken out by session, with a where-you-left-off call), a **Docs Explorer** for reading each repo's Markdown files in the browser, a **Repo Selector** for ticking any repos (personal, private, public, and organization repos) and copying a clean three-sentence summary sheet into another document, an **In Flight** view of every unmerged branch and open PR across all repos, a **Resume** packet per project for context switching, and a **Components** inventory of reusable infrastructure across repos. **Runs locally as a Flask app — this is the supported way to use it**, with an optional **hosted read-only copy**: GitHub Actions runs the same app headless about every two hours and publishes the passphrase-encrypted phone snapshot to Netlify (Settings → Hosted site). A Node.js/Netlify serverless port still lives in `netlify/` for reference only; that hosted deployment was decommissioned on 2026-07-23 and is not how the hosted copy works.
 
 ---
 
