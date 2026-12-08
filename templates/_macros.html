@@ -54,6 +54,7 @@
 <div class="subnav" role="tablist" aria-label="Portfolio views">
     <a href="{{ url_for('portfolio_view') }}" class="subnav-link {% if current == 'themes' %}active{% endif %}">By theme</a>
     <a href="{{ url_for('portfolio_view', tab='infra') }}" class="subnav-link {% if current == 'infra' %}active{% endif %}">Infrastructure</a>
+    <a href="{{ url_for('portfolio_view', tab='export') }}" class="subnav-link {% if current == 'export' %}active{% endif %}">Export</a>
     <a href="{{ url_for('components_view') }}" class="subnav-link {% if current == 'components' %}active{% endif %}">Components scan</a>
 </div>
 {%- endmacro %}

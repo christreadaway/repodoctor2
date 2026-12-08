@@ -6308,6 +6308,36 @@ a.session-branch:hover { border-color: var(--tk-cyan-fg); }
 .pf-infra-sources ul { margin: 4px 0 0; padding-left: 18px; }
 .pf-gap { color: var(--amber-100); font-size: 0.78rem; }
 
+/* Portfolio → Export tab */
+.pf-stale { color: var(--amber-100); }
+.pf-export-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-sm) var(--space-md); margin-bottom: var(--space-md); }
+.pf-export-bar .pf-muted { flex: 1 1 18rem; min-width: 0; }
+.pf-export-stale { margin: 0 0 var(--space-md); font-size: 0.85rem; }
+.pf-export-stale > summary { cursor: pointer; color: var(--amber-100); }
+.pf-export-stale p { margin: 6px 0 0; overflow-wrap: anywhere; }
+.pf-share, .pf-export-preview { margin-top: var(--space-xl); }
+.pf-export-log { margin-top: var(--space-lg); font-size: 0.85rem; }
+.pf-export-log > summary { cursor: pointer; color: var(--text-secondary); }
+.pf-export-log textarea { width: 100%; margin-top: 6px; }
+.pf-share h2, .pf-export-preview h2 { font-size: 1.05rem; margin: 0 0 6px; color: var(--green-100); }
+.pf-share > .pf-muted { margin: 0 0 var(--space-sm); max-width: 62rem; }
+.pf-share-form { display: grid; gap: var(--space-sm); }
+.pf-share-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.pf-share-row label { font-size: 0.8rem; color: var(--text-secondary); }
+.pf-share-field { display: flex; align-items: center; gap: 8px; flex: 1 1 16rem; min-width: 0; max-width: 24rem; }
+.pf-share-field label { flex: 0 0 4.5rem; }
+.pf-share-row input[type=password] {
+  background: var(--bg-deep); color: var(--text-primary);
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 6px 8px; font-family: var(--font-mono); font-size: 0.85rem; flex: 1 1 12rem; min-width: 0; max-width: 20rem;
+}
+.pf-share-form p { margin: 0; max-width: 62rem; }
+.pf-export-pre {
+  margin: 0; padding: var(--space-md); max-height: 70vh; overflow: auto;
+  white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.8rem; line-height: 1.5;
+  background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
+
 @media (max-width: 700px) {
   .pf-row { flex-direction: column; }
   .pf-tags { justify-content: flex-start; flex-basis: auto; }

@@ -1,7 +1,7 @@
 # RepoDoctor2 — Project Status
 
-**Last Updated:** 2026-12-06 (Session 26 — Hosted site: GitHub keeps the phone copy fresh)
-**Current Branch:** `claude/fervent-tesla-2deufw` (Session 26, not yet on `main`; Sessions 23-25 are on `main`)
+**Last Updated:** 2026-12-08 (Session 27 — Portfolio export with current summaries and a protected share page)
+**Current Branch:** `claude/serene-thompson-l1m4aq` (Session 27, not yet on `main`; Sessions 23-26 are on `main`)
 **Overall Progress:** ~97%
 
 ---
@@ -12,7 +12,20 @@ RepoDoctor2 is a Flask web app that visualizes all your GitHub repos: branch cou
 
 ---
 
-## Latest — Session 26 (2026-12-06)
+## Latest — Session 27 (2026-12-08)
+
+- **Portfolio → Export (new tab).** One list of every project with a 2-3 sentence summary, grouped by theme, each project written out once. The header counts projects per GitHub account so you can confirm organization repos are all there, and names anything excluded in Settings.
+- **CHECK FOR UPDATES** does two steps under one progress overlay: a full rescan of GitHub, then a fresh summary for each project that is new or has changed (4 at a time). A project whose last push, description, default branch and archived flag are unchanged is left alone and costs nothing.
+- **Built to be accurate.** Summaries are written from the repo's PRODUCT_SPEC, PROJECT_STATUS, SESSION_NOTES, README and the 20 newest commits with dates (CLAUDE.md is left out: it's instructions, not facts). Every GitHub read is strict: if one fails, no summary is written and the old one stays, marked "project has changed since this summary was written". The rescan refuses to run on a partial repo list. Empty repos get a plain statement with no AI call. Thin material is flagged "limited information".
+- **Share with a password.** DOWNLOAD PROTECTED PAGE makes one HTML file with the list encrypted inside (the phone snapshot's AES-256-GCM / PBKDF2 code and password strength check). It opens in any browser, shows nothing until the password is typed, leaves out health grades, branch counts and the infrastructure map, and can be limited to public projects. The password is never saved or logged.
+- **Logging.** Every update check, summary written or failed, and download goes to `data/logs/portfolio.log` and `app.log`. The Export tab has an Export log panel with COPY FOR CLAUDE CODE.
+- **Also:** the Themes tab shows the full summary on each row; the phone snapshot's one-liners use the export summary first; export summaries travel with the hosted site's notes sync.
+- **Not yet checked against a live Anthropic key.** The flow was tested end to end with the AI reply faked; the wording quality of real summaries is the first thing to look at on the Mac.
+- **Tests: 1,175 passing** (was 1,141). New: `test_portfolio_export.py` (34). Chromium at 390px and 1280px against a fake GitHub: new org repo appears, deleted repo drops, pushed repo is rewritten, a failed read is reported and marked, the protected file opens from disk with the password and not without.
+
+---
+
+## Session 26 (2026-12-06)
 
 - **Hosted site (Settings → Hosted site), on top of the Mac app.** Netlify can't run Python, so GitHub Actions runs this same app headless from the `repodoctor2` repo about every two hours (and on RUN NOW), reads every repo, and publishes the passphrase-encrypted phone copy to the same Netlify link. Your phone stays current with the Mac switched off. Read-only; editing stays on the Mac.
 - **More on the phone copy** (from GitHub or from PUBLISH NOW on the Mac): Left off (Claude Code sessions from the last 14 days with AI recaps), In flight, Projects with a Resume packet for each project pushed in the last 60 days (up to 20), and Status (when and how it was built, plus the decrypted build log with COPY FOR CLAUDE CODE).

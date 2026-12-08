@@ -169,7 +169,7 @@ class GitHubClient:
             return data
         return None
 
-    def get_repos(self) -> list[dict]:
+    def get_repos(self, strict: bool = False) -> list[dict]:
         """Fetch all repositories accessible to the authenticated user.
 
         affiliation covers the three ways a repo can be "mine": repos I own,
@@ -179,13 +179,20 @@ class GitHubClient:
 
         Raises GitHubAuthError (via _get) if GitHub returns 401 so the caller
         can show a clear remediation message instead of silently returning
-        an empty list.
+        an empty list. strict=True also raises GitHubFetchError when any page
+        fails (rate limit, 5xx) instead of returning a partial list.
         """
-        return self._get_paginated(
-            f"{GITHUB_API}/user/repos", "get_repos",
-            params={"sort": "updated", "direction": "desc",
-                    "affiliation": "owner,collaborator,organization_member"},
-        )
+        params = {"sort": "updated", "direction": "desc",
+                  "affiliation": "owner,collaborator,organization_member"}
+        if strict:
+            # The Portfolio export promises "every project": a failed page
+            # must stop the scan, not quietly drop the repos on it.
+            items, truncated = self._get_paginated_strict(
+                f"{GITHUB_API}/user/repos", "repo list", params=params, max_pages=50)
+            if truncated:
+                raise GitHubFetchError("repo list is longer than 5,000 repos")
+            return items
+        return self._get_paginated(f"{GITHUB_API}/user/repos", "get_repos", params=params)
 
     def get_branches(self, owner: str, repo: str, strict: bool = False) -> list[dict]:
         """Fetch all branches for a repo. strict=True raises GitHubFetchError
@@ -311,6 +318,70 @@ class GitHubClient:
             if raw.status_code == 200:
                 return raw.content.decode("utf-8", errors="replace")
         return None
+
+    @staticmethod
+    def _decode_content(data) -> str | None:
+        """Text of a contents-API file object, or None when it carries none
+        (a directory listing, or a file over 1 MB)."""
+        import base64
+        if not isinstance(data, dict) or data.get("type") != "file":
+            return None
+        if data.get("encoding") != "base64":
+            return None
+        try:
+            return base64.b64decode(data.get("content") or "").decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 - undecodable is "no text", not a crash
+            return None
+
+    def read_text_strict(self, owner: str, repo: str, path: str | None,
+                         ref: str | None = None) -> str | None:
+        """Text of one file (path=None reads the repo's README, whatever it is
+        named). None ONLY when GitHub says it doesn't exist (404); a rate
+        limit, 5xx or access block raises GitHubFetchError. The plain
+        get_file_content can't tell those apart, which is how a summary could
+        be written from half its material and still look complete."""
+        from urllib.parse import quote
+        base = f"{GITHUB_API}/repos/{owner}/{repo}"
+        url = f"{base}/contents/{quote(path, safe='/')}" if path else f"{base}/readme"
+        label = path or "README"
+        params = {"ref": ref} if ref else {}
+        resp = self._get(url, params=params)
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 200:
+            raise GitHubFetchError(f"{label}: HTTP {resp.status_code}{_failure_hint(resp)}")
+        data = resp.json()
+        text = self._decode_content(data)
+        if text is None and isinstance(data, dict) and data.get("type") == "file":
+            # Over 1 MB: the JSON form has no content, the raw form does.
+            raw = self._get(url, params=params, headers={"Accept": "application/vnd.github.raw"})
+            if raw.status_code != 200:
+                raise GitHubFetchError(f"{label}: HTTP {raw.status_code}{_failure_hint(raw)}")
+            text = raw.content.decode("utf-8", errors="replace")
+        return text
+
+    def recent_commits_strict(self, owner: str, repo: str, ref: str | None = None,
+                              count: int = 20) -> list[dict]:
+        """The newest `count` commits on `ref` as [{"date", "message"}] (first
+        line of each message). [] for an empty repository (409); any other
+        failure raises GitHubFetchError."""
+        params: dict = {"per_page": count}
+        if ref:
+            params["sha"] = ref
+        resp = self._get(f"{GITHUB_API}/repos/{owner}/{repo}/commits", params=params)
+        if resp.status_code == 409:
+            return []
+        if resp.status_code != 200:
+            raise GitHubFetchError(f"commits: HTTP {resp.status_code}{_failure_hint(resp)}")
+        out = []
+        data = resp.json()
+        for c in data if isinstance(data, list) else []:
+            commit = (c or {}).get("commit") or {}
+            message = (commit.get("message") or "").strip().splitlines()
+            date = ((commit.get("committer") or {}).get("date")
+                    or (commit.get("author") or {}).get("date") or "")
+            out.append({"date": date, "message": message[0][:200] if message else ""})
+        return out
 
     def get_root_files(self, owner: str, repo: str, ref: str | None = None) -> list[str]:
         """Fetch the list of file/dir names in the repo root."""
@@ -740,6 +811,44 @@ def fetch_repo_docs(
                 break
 
     return {"docs": docs, "readme": readme}
+
+
+# What a Portfolio export summary is written from, with a per-source budget.
+# CLAUDE.md is left out on purpose: it holds working instructions for Claude,
+# not facts about the project, and summaries drifted toward describing it.
+SUMMARY_DOCS = (
+    ("PRODUCT_SPEC.md", "product_spec", 6000),
+    ("PROJECT_STATUS.md", "project_status", 6000),
+    ("SESSION_NOTES.md", "session_notes", 4000),
+)
+SUMMARY_README_CHARS = 6000
+SUMMARY_COMMITS = 20
+
+
+def fetch_summary_sources(client: GitHubClient, repo: dict) -> dict:
+    """Everything a Portfolio export summary is written from, for one scanned
+    repo: {"docs": {key: text}, "readme": str, "commits": [{"date","message"}]}.
+
+    Every read is strict: if GitHub doesn't answer one of them this raises
+    GitHubFetchError and no summary is written, so a summary is never built
+    from partial material and stamped as current."""
+    owner, name = repo["owner"], repo["name"]
+    ref = repo.get("default_branch") or None
+    commits = client.recent_commits_strict(owner, name, ref=ref, count=SUMMARY_COMMITS)
+    if not commits:
+        # Empty repository: there is no tree, README or doc to read.
+        return {"docs": {}, "readme": "", "commits": []}
+    _, paths = client.check_required_files(owner, name, ref=ref, strict=True)
+    docs: dict[str, str] = {}
+    for filename, key, limit in SUMMARY_DOCS:
+        path = paths.get(filename)
+        if not path:
+            continue
+        text = client.read_text_strict(owner, name, path, ref=ref)
+        if text and text.strip():
+            docs[key] = text[:limit]
+    readme = client.read_text_strict(owner, name, None, ref=ref) or ""
+    return {"docs": docs, "readme": readme[:SUMMARY_README_CHARS], "commits": commits}
 
 
 def scan_repo_lite(client: GitHubClient, repo: dict) -> dict:

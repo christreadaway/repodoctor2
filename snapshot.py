@@ -1496,7 +1496,7 @@ _SHELL_TEMPLATE = """<!doctype html>
 <main id="rd-lock" class="rd-lock">
   <div class="rd-card">
     <p class="rd-brand">RepoDoctor</p>
-    <h1>Snapshot</h1>
+    <h1>@@HEADING@@</h1>
     <p class="rd-built">Built @@LABEL@@</p>
     <form id="rd-form" novalidate>
       <label class="rd-label" for="rd-pass">Passphrase</label>
@@ -1505,12 +1505,12 @@ _SHELL_TEMPLATE = """<!doctype html>
       <button id="rd-unlock" class="rd-btn" type="submit">UNLOCK</button>
       <p id="rd-status" class="rd-status" role="status" aria-live="polite"></p>
     </form>
-    <noscript><p class="rd-status is-error">This snapshot needs JavaScript to unlock.</p></noscript>
-    <p class="rd-note">Read-only and encrypted. It opens only with your passphrase, right here in this browser.</p>
+    <noscript><p class="rd-status is-error">This @@NOUN@@ needs JavaScript to unlock.</p></noscript>
+    <p class="rd-note">@@NOTE@@</p>
   </div>
 </main>
 <div id="rd-app" hidden>
-  <div class="rd-bar"><p class="rd-brand">RepoDoctor snapshot</p><button id="rd-forget" class="rd-forget" type="button" title="Lock this page and forget the passphrase on this device">FORGET</button></div>
+  <div class="rd-bar"><p class="rd-brand">@@BAR@@</p><button id="rd-forget" class="rd-forget" type="button" title="Lock this page and forget the passphrase on this device">FORGET</button></div>
   <div id="rd-content"></div>
 </div>
 <script type="application/json" id="rd-payload">@@PAYLOAD@@</script>
@@ -1547,12 +1547,25 @@ _REMEMBER_HTML = ('<label class="rd-remember"><input id="rd-remember" type="chec
 _NO_REMEMBER_HTML = '<p class="rd-hint rd-hint-solo">Preview on your Mac: nothing is remembered here.</p>'
 
 
-def build_shell(payload: dict, built_label: str, allow_remember: bool = True) -> str:
+# The wording of the lock screen. The phone snapshot uses these defaults; the
+# Portfolio's protected share page passes its own (see app.portfolio_share).
+SHELL_COPY = {
+    "title": SHELL_TITLE,
+    "heading": "Snapshot",
+    "bar": "RepoDoctor snapshot",
+    "noun": "snapshot",
+    "note": "Read-only and encrypted. It opens only with your passphrase, right here in this browser.",
+}
+
+
+def build_shell(payload: dict, built_label: str, allow_remember: bool = True,
+                copy: dict | None = None, hint: str | None = None) -> str:
     """The public index.html. Holds no plaintext data: only the generic title,
     the built label (a date/time string), the validated ciphertext payload, and
     SHELL_SCRIPT. The page carries its own <meta> CSP too, so it stays locked
     down even where the _headers file isn't applied."""
     validate_payload(payload)
+    text = {**SHELL_COPY, **{k: str(v) for k, v in (copy or {}).items() if k in SHELL_COPY}}
     label = _clean_label(built_label) or "recently"
     # The payload is ints, two fixed strings and base64 (validated above), so
     # it can't close the <script> element; escape <>& anyway, belt and braces.
@@ -1561,13 +1574,19 @@ def build_shell(payload: dict, built_label: str, allow_remember: bool = True) ->
                     .replace("&", "\\u0026"))
     values = {
         "CSP": html.escape(_csp([script_hash(SHELL_SCRIPT)], meta=True), quote=True),
-        "TITLE": html.escape(SHELL_TITLE),
+        "TITLE": html.escape(text["title"]),
+        "HEADING": html.escape(text["heading"]),
+        "BAR": html.escape(text["bar"]),
+        "NOUN": html.escape(text["noun"]),
+        "NOTE": html.escape(text["note"]),
         "FAVICON": html.escape(_FAVICON, quote=True),
         "CSS": _SHELL_CSS,
         "LABEL": html.escape(label),
         "PAYLOAD": payload_json,
         "SCRIPT": SHELL_SCRIPT,
-        "REMEMBER": _REMEMBER_HTML if allow_remember else _NO_REMEMBER_HTML,
+        "REMEMBER": (_REMEMBER_HTML if allow_remember
+                     else _NO_REMEMBER_HTML if hint is None
+                     else f'<p class="rd-hint rd-hint-solo">{html.escape(hint)}</p>'),
     }
     # One pass, so text inserted for one placeholder is never re-scanned.
     return re.sub(r"@@([A-Z]+)@@", lambda m: values[m.group(1)], _SHELL_TEMPLATE)

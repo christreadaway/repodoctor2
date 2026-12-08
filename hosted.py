@@ -83,6 +83,7 @@ STATE_JSON_FILES = {
     "infra_homes": "INFRA_HOMES_PATH",
     "project_summaries": "SUMMARIES_PATH",         # one-liners, planned steps
     "selector_blurbs": "SELECTOR_BLURBS_PATH",
+    "portfolio_summaries": "PORTFOLIO_SUMMARIES_PATH",  # Portfolio export summaries
     "briefs": "BRIEFS_PATH",
     "session_recaps": "SESSION_RECAPS_PATH",       # Left off recaps
     "activity_summaries": "ACTIVITY_SUMMARIES_PATH",  # "What we shipped"

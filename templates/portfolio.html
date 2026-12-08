@@ -13,10 +13,11 @@
                     title="{{ r.health.title }}">{{ r.health.grade }}</button>{% endif %}
             {% if r.open_branches %}<a href="{{ url_for('resume_view', owner=r.owner, name=r.name) }}" class="chip next-merge" title="unmerged branches (from In flight)">{{ r.open_branches }} open</a>{% endif %}
         </div>
-        <p class="pf-one-liner">{% if r.one_liner %}{{ r.one_liner }}{% else %}<span class="pf-muted">No summary yet.</span>{% endif %}</p>
+        <p class="pf-one-liner">{% if r.summary %}{{ r.summary }}{% elif r.one_liner %}{{ r.one_liner }}{% else %}<span class="pf-muted">No summary yet.</span>{% endif %}</p>
         <div class="pf-meta">
             {% if r.pushed_at %}<span>pushed {{ r.pushed_at|central_time }}</span>{% endif %}
-            {% if r.how_finished %}<span>· {{ r.how_finished }}</span>{% endif %}
+            {% if r.summary_status == 'changed' %}<span class="pf-stale">· changed since this summary was written</span>
+            {% elif r.how_finished and not r.summary %}<span>· {{ r.how_finished }}</span>{% endif %}
         </div>
         {% if r.health %}<div class="health-breakdown pf-health" hidden>{{ health_breakdown(r.health) }}</div>{% endif %}
     </div>
@@ -40,8 +41,12 @@
     </div>
     {% if scan_results %}
     <div class="page-actions">
+        {% if tab == 'export' %}
         <button type="button" class="btn btn-primary" id="copy-portfolio-btn">COPY FOR CLAUDE</button>
         <a href="{{ url_for('portfolio_export') }}" class="btn btn-secondary">DOWNLOAD .MD</a>
+        {% else %}
+        <a href="{{ url_for('portfolio_view', tab='export') }}" class="btn btn-primary">EXPORT</a>
+        {% endif %}
     </div>
     {% endif %}
 </div>
@@ -182,6 +187,85 @@
 <p class="pf-empty">No projects yet in: {{ empty_tags|join(' · ') }}. Add them with + TAG on any project, or remove unused tags under MANAGE TAGS.</p>
 {% endif %}
 
+{% elif tab == 'export' %}
+{% set st = export_stats %}
+{% set stale_n = st.changed + st.missing %}
+<p class="projects-hint">
+    One list of every project with a 2-3 sentence summary, written from each repo's own docs, README and newest commits.
+    <strong>CHECK FOR UPDATES</strong> rescans GitHub, then rewrites the summary of any project that is new or has changed.
+    A summary that isn't current is always marked, here and in the export.
+</p>
+
+<div class="briefing-stats">
+    <span class="briefing-stat"><strong>{{ st.total }}</strong> projects</span>
+    {% for owner, n in st.owners %}<span class="briefing-stat"><strong>{{ n }}</strong> {{ owner }}</span>{% endfor %}
+    <span class="briefing-stat briefing-stat-ok"><strong>{{ st.current }}</strong> current</span>
+    {% if st.changed %}<span class="briefing-stat briefing-stat-warn"><strong>{{ st.changed }}</strong> changed since summary</span>{% endif %}
+    {% if st.missing %}<span class="briefing-stat briefing-stat-missing"><strong>{{ st.missing }}</strong> no summary yet</span>{% endif %}
+</div>
+
+<div class="pf-export-bar">
+    <button type="button" class="btn btn-primary" id="pf-update-btn"
+            {% if not github_connected %}disabled title="Reconnect first (see the banner above)."{% elif not has_ai_key %}disabled title="Add an Anthropic API key in Settings first."{% endif %}>CHECK FOR UPDATES</button>
+    <span class="pf-muted">
+        Last checked against GitHub: <strong>{{ scan_results.scanned_at|central_time or 'never' }}</strong>.
+        {% if stale_n %}{{ stale_n }} project{{ 's' if stale_n != 1 }} need{{ 's' if stale_n == 1 }} a fresh summary.{% else %}Every summary matches that check.{% endif %}
+        Takes about a minute, plus a few seconds and well under a cent for each project that changed.
+    </span>
+</div>
+{% if not has_ai_key and github_connected %}
+<p class="pf-empty">Summaries need an Anthropic API key. Add one under <a href="{{ url_for('settings') }}">Settings</a>.</p>
+{% endif %}
+{% if excluded_repos %}
+<p class="pf-empty">Not listed, because they're excluded in <a href="{{ url_for('settings') }}">Settings</a>: {{ excluded_repos|join(', ') }}.</p>
+{% endif %}
+{% if st.owners|length == 1 %}
+<p class="pf-empty">Only one GitHub account shows up ({{ st.owners[0][0] }}). If an organization's projects are missing, your GitHub token doesn't have access to that organization yet: open the token on GitHub, authorize it for the organization, then press CHECK FOR UPDATES.</p>
+{% endif %}
+{% if st.stale %}
+<details class="pf-export-stale">
+    <summary>{{ stale_n }} not current</summary>
+    <p class="pf-muted">{{ st.stale|join(', ') }}</p>
+</details>
+{% endif %}
+
+<section class="pf-share" id="pf-share">
+    <h2>Share it with a password</h2>
+    <p class="pf-muted">
+        Makes one HTML file with the summaries list encrypted inside it. Email it, drop it in a shared folder, or put it on any website:
+        it opens in a browser and shows nothing until the password is typed. It leaves out health grades, branch counts and the
+        infrastructure map, and links only to public repos. Send the password separately from the file.
+    </p>
+    <form method="POST" action="{{ url_for('portfolio_share') }}" class="pf-share-form" autocomplete="off">
+        <div class="pf-share-row">
+            <span class="pf-share-field"><label for="pf-share-pass">Password</label>
+            <input type="password" id="pf-share-pass" name="passphrase" required minlength="{{ share_min_len }}" autocomplete="new-password"
+                   placeholder="At least {{ share_min_len }} characters"></span>
+            <span class="pf-share-field"><label for="pf-share-pass2">Again</label>
+            <input type="password" id="pf-share-pass2" name="passphrase_again" required autocomplete="new-password"></span>
+        </div>
+        <div class="pf-share-row">
+            <label class="pf-pick"><input type="radio" name="scope" value="all" checked> Every project ({{ st.total }})</label>
+            <label class="pf-pick"><input type="radio" name="scope" value="public"> Public projects only</label>
+            <button type="submit" class="btn btn-secondary">DOWNLOAD PROTECTED PAGE</button>
+        </div>
+        <p class="pf-muted">Four random words make a good password. It isn't saved anywhere, so note it down: there is no way to recover it, only to make a new file.
+        {% if stale_n %}<strong>{{ stale_n }} summar{{ 'y is' if stale_n == 1 else 'ies are' }} not current.</strong> Press CHECK FOR UPDATES first if you want the page fully up to date.{% endif %}</p>
+    </form>
+</section>
+
+<section class="pf-export-preview">
+    <h2>Preview</h2>
+    <pre class="pf-export-pre" tabindex="0">{{ markdown }}</pre>
+</section>
+
+<details class="pf-export-log">
+    <summary>Export log (for debugging)</summary>
+    <p class="pf-muted">The last {{ export_log|length }} export events from <code>data/logs/portfolio.log</code>: every update check, every summary written or failed, every download. Something off? Copy this and paste it into Claude Code.</p>
+    <textarea id="pf-export-log" class="debug-log" rows="10" readonly spellcheck="false">{% if export_log %}{{ export_log|join('\n') }}{% else %}(no export events yet){% endif %}</textarea>
+    <div class="debug-log-actions"><button type="button" class="btn btn-secondary btn-sm" id="pf-export-log-copy">COPY FOR CLAUDE CODE</button></div>
+</details>
+
 {% else %}
 <p class="projects-hint">
     The shared building blocks any new project should attach to instead of rebuilding. For each area, pick the
@@ -291,6 +375,28 @@
           window.location.reload();
         })
         .catch(function (e) { btn.disabled = false; btn.textContent = label; alert("Tag suggestion failed: " + e.message); });
+    });
+  });
+
+  var logBtn = document.getElementById("pf-export-log-copy");
+  var logBox = document.getElementById("pf-export-log");
+  if (logBtn && logBox) logBtn.addEventListener("click", function () { copyToClipboard(logBox.value, logBtn); });
+
+  var updateBtn = document.getElementById("pf-update-btn");
+  if (updateBtn) updateBtn.addEventListener("click", function () {
+    window.runGenerationQueue({
+      prepare: function () {
+        return window.postJson("/api/portfolio/export/scan", {}).then(function (d) { return d.targets || []; });
+      },
+      prepareLabel: "Step 1 of 2 — rescanning every repo on GitHub…",
+      urlFor: function (fullName) {
+        var parts = fullName.split("/");
+        return "/api/portfolio/summary/" + encodeURIComponent(parts[0]) + "/" + encodeURIComponent(parts.slice(1).join("/"));
+      },
+      body: {},
+      concurrency: 4,
+      title: "CHECKING FOR UPDATES",
+      detail: "Step 2 rewrites the summary of each project that is new or has changed, from its docs, README and newest commits.",
     });
   });
 

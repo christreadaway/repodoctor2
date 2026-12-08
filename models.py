@@ -1071,6 +1071,38 @@ def save_portfolio_suggestions(data: dict):
     _save_json(PORTFOLIO_SUGGESTIONS_PATH, data)
 
 
+# Export summaries: one 2-3 sentence summary per repo, keyed by owner/name and
+# stamped with the fingerprint of the repo state it was written against
+# (portfolio.summary_fingerprint), so the export can tell current from stale.
+PORTFOLIO_SUMMARIES_PATH = os.path.join(DATA_DIR, "portfolio_summaries.json")
+
+
+def get_portfolio_summaries() -> dict:
+    data = _load_json(PORTFOLIO_SUMMARIES_PATH)
+    return data if isinstance(data, dict) else {}
+
+
+def save_portfolio_summary(full_name: str, entry: dict):
+    with _STORE_LOCK:
+        data = get_portfolio_summaries()
+        data[full_name] = {**entry, "generated_at":
+                           datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        _save_json(PORTFOLIO_SUMMARIES_PATH, data)
+
+
+def prune_portfolio_summaries(keep: set[str]) -> int:
+    """Drop summaries for repos no longer in the scan (deleted, renamed or
+    excluded). Returns how many went."""
+    with _STORE_LOCK:
+        data = get_portfolio_summaries()
+        gone = [k for k in data if k not in keep]
+        if gone:
+            for k in gone:
+                del data[k]
+            _save_json(PORTFOLIO_SUMMARIES_PATH, data)
+        return len(gone)
+
+
 def get_infra_homes() -> dict:
     data = _load_json(INFRA_HOMES_PATH)
     return data if isinstance(data, dict) else {}

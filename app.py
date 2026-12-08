@@ -6,6 +6,7 @@ Simplified mode: repo overview with branch counts + required file checks.
 """
 
 import datetime
+import json as _json
 import logging
 import os
 import re
@@ -748,10 +749,15 @@ def scan():
     return redirect(url_for("dashboard"))
 
 
-def _perform_scan(client) -> dict:
+def _perform_scan(client, strict: bool = False) -> dict:
     """Scan every repo (minus Settings' excluded ones) and make it the
-    current scan, saved to disk. Shared by the Scan button and the hosted
-    site's GitHub build (hosted_build.py). Returns the scan."""
+    current scan, saved to disk. Shared by the Scan button, the Portfolio
+    export's update check and the hosted site's GitHub build
+    (hosted_build.py). Returns the scan.
+
+    strict: raise gh.GitHubFetchError (leaving the current scan untouched)
+    when GitHub doesn't return the complete repo list, instead of scanning a
+    partial one."""
     global _scan_results, _activity_cache, _activity_ranges
     _activity_cache = None
     _activity_ranges = {}
@@ -759,7 +765,7 @@ def _perform_scan(client) -> dict:
     excluded = set(prefs.get("excluded_repos", []))
 
     t0 = time.monotonic()
-    repos = client.get_repos()
+    repos = client.get_repos(strict=True) if strict else client.get_repos()
     to_scan = [r for r in repos
                if not (r["full_name"] in excluded or r["name"] in excluded)]
     results = _scan_repos_parallel(client, to_scan)
@@ -4397,6 +4403,7 @@ def _portfolio_view_data():
         models.get_project_summaries(), (inflight_cache or {}).get("items") or [],
         activity_cutoff=cutoff.replace("+00:00", "Z"),
         grades=_health_report(repos, groups, inflight_cache=inflight_cache)["grades"],
+        export=models.get_portfolio_summaries(),
     )
     infra = portfolio.infrastructure_view(models.get_components(), repos,
                                           models.get_infra_homes(), components)
@@ -4411,10 +4418,10 @@ def portfolio_view():
     _portfolio_seed_tags()
     groups, view, infra = _portfolio_view_data()
     tab = request.args.get("tab", "themes")
-    if tab not in ("themes", "infra"):
+    if tab not in ("themes", "infra", "export"):
         tab = "themes"
     suggestions = models.get_portfolio_suggestions()
-    markdown = portfolio.compose_markdown(view, infra, session.get("github_user", ""), _central_today())
+    markdown = _portfolio_markdown(view, infra)
     return render_template(
         "portfolio.html",
         scan_results=_scan_results,
@@ -4429,7 +4436,33 @@ def portfolio_view():
         components_scanned=bool(models.get_components()),
         markdown=markdown,
         active_days=_PORTFOLIO_ACTIVE_DAYS,
+        export_stats=portfolio.export_stats(view),
+        excluded_repos=_portfolio_excluded(),
+        share_min_len=_portfolio_share_min_len(),
+        has_ai_key=bool((_get_credentials() or {}).get("anthropic_key")),
+        export_log=[_json.dumps(e, default=str) for e in models.tail_portfolio_log(60)]
+        if tab == "export" else [],
     )
+
+
+def _portfolio_excluded() -> list[str]:
+    return sorted({str(x) for x in models.get_preferences().get("excluded_repos", []) if x},
+                  key=str.lower)
+
+
+def _portfolio_scanned_label() -> str:
+    return _central_time((_scan_results or {}).get("scanned_at") or "")
+
+
+def _portfolio_markdown(view: dict, infra: list[dict]) -> str:
+    return portfolio.compose_markdown(
+        view, infra, session.get("github_user", ""), _central_today(),
+        scanned=_portfolio_scanned_label(), excluded=_portfolio_excluded())
+
+
+def _portfolio_share_min_len() -> int:
+    import snapshot as snap
+    return snap.MIN_PASSPHRASE_LEN
 
 
 def _portfolio_back():
@@ -4603,9 +4636,195 @@ def portfolio_export():
         flash("No scan data yet — run a scan first.", "error")
         return redirect(url_for("portfolio_view"))
     _, view, infra = _portfolio_view_data()
-    markdown = portfolio.compose_markdown(view, infra, session.get("github_user", ""), _central_today())
+    markdown = _portfolio_markdown(view, infra)
+    st = portfolio.export_stats(view)
+    models.log_portfolio_event("export_download", format="md", repos=st["total"],
+                               current=st["current"], changed=st["changed"], missing=st["missing"])
     return Response(markdown, mimetype="text/markdown; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="portfolio-{_central_today()}.md"'})
+
+
+# --- Portfolio export: check GitHub for updates, then refresh summaries -------
+# CHECK FOR UPDATES on the Export tab runs these two in order from the page:
+#   1. POST /api/portfolio/export/scan       one full rescan of every repo
+#   2. POST /api/portfolio/summary/<o>/<n>   once per new / changed repo
+# Each summary is stamped with portfolio.summary_fingerprint(repo), so a repo
+# is rewritten only when GitHub shows it moved. Everything logs to
+# data/logs/portfolio.log (export_scan*, summary_*, export_download, share_*).
+
+def _pf_event(event: str, **fields) -> None:
+    """One export event to data/logs/portfolio.log AND a line in app.log
+    (errors as warnings), so Settings → Debug log shows it too."""
+    models.log_portfolio_event(event, **fields)
+    line = " ".join(f"{k}={str(v)[:200]!r}" for k, v in fields.items())
+    (logger.warning if event.endswith(("_error", "_rejected")) else logger.info)(
+        "portfolio export: %s %s", event, line)
+
+
+def _portfolio_ms(t0: float) -> int:
+    return int((time.monotonic() - t0) * 1000)
+
+
+@app.route("/api/portfolio/export/scan", methods=["POST"])
+@_require_auth_api
+def portfolio_export_scan():
+    """Rescan every repo, then report which summaries are missing or out of
+    date. If GitHub can't return the complete repo list the old scan stays in
+    place and nothing is reported as current."""
+    client = _get_github_client()
+    if not client:
+        return jsonify({"error": NOT_CONNECTED_REMEDY}), 401
+    t0 = time.monotonic()
+    before = {_repo_full_name(r) for r in (_scan_results or {}).get("repos", [])}
+    try:
+        scan_now = _perform_scan(client, strict=True)
+    except gh.GitHubFetchError as e:
+        _pf_event("export_scan_error", error=str(e)[:300], elapsed_ms=_portfolio_ms(t0))
+        return jsonify({"error": f"GitHub didn't return the full list of repos ({str(e)[:160]}). "
+                                 "Nothing was changed. Try again in a few minutes."}), 502
+    _hosted_sync_in_background("scan")
+    repos = scan_now.get("repos", [])
+    now = {_repo_full_name(r) for r in repos}
+    pruned = models.prune_portfolio_summaries(now)
+    targets = portfolio.stale_targets(repos, models.get_portfolio_summaries())
+    failed = sorted(_repo_full_name(r) for r in repos if r.get("error"))
+    owners: dict[str, int] = {}
+    for r in repos:
+        owners[r.get("owner", "")] = owners.get(r.get("owner", ""), 0) + 1
+    _pf_event(
+        "export_scan", repos=len(repos), owners=owners, new=sorted(now - before),
+        gone=sorted(before - now), pruned=pruned, stale=len(targets), scan_errors=failed,
+        elapsed_ms=_portfolio_ms(t0))
+    return jsonify({"ok": True, "total": len(repos), "targets": targets, "owners": owners,
+                    "new": sorted(now - before), "gone": sorted(before - now),
+                    "scan_errors": failed})
+
+
+def _generate_portfolio_summary(client, creds: dict, repo: dict) -> dict:
+    """Write + save the export summary for one repo. Raises when GitHub can't
+    be read completely or the AI fails, so a good saved summary is never
+    replaced by a guess; the caller reports it and the repo stays marked as
+    not current."""
+    full = _repo_full_name(repo)
+    fingerprint = portfolio.summary_fingerprint(repo)
+    sources = gh.fetch_summary_sources(client, repo)
+    basis = portfolio.summary_basis(repo, sources)
+    if not portfolio.has_material(repo, sources):
+        entry = {"summary": portfolio.empty_summary(repo), "thin": True, "fingerprint": fingerprint,
+                 "pushed_at": repo.get("pushed_at") or "", "basis": [], "model": ""}
+        models.save_portfolio_summary(full, entry)
+        _pf_event("summary_empty", repo=full, fingerprint=fingerprint)
+        return entry
+    model = models.get_ai_model()
+    today = datetime.datetime.now(_CENTRAL_TZ or datetime.timezone.utc).date()
+    raw, usage = ai.request_json(
+        anthropic.Anthropic(api_key=creds["anthropic_key"]),
+        model=model, max_tokens=500, schema=portfolio.SUMMARY_SCHEMA,
+        system=portfolio.SUMMARY_SYSTEM,
+        messages=[{"role": "user", "content": portfolio.summary_prompt(repo, sources, today)}],
+    )
+    in_tok, out_tok = usage["input_tokens"], usage["output_tokens"]
+    cost = ai.estimate_cost(in_tok, out_tok, model=model)
+    _session_cost.add(in_tok, out_tok, cost)
+    text = portfolio.clean_summary((raw or {}).get("summary"))
+    if not text:
+        raise ValueError("The AI returned an empty summary.")
+    entry = {"summary": text, "thin": bool((raw or {}).get("thin")), "fingerprint": fingerprint,
+             "pushed_at": repo.get("pushed_at") or "", "basis": basis, "model": model}
+    models.save_portfolio_summary(full, entry)
+    _pf_event(
+        "summary_done", repo=full, fingerprint=fingerprint, model=model, basis=basis,
+        thin=entry["thin"], chars=len(text), commits=len(sources["commits"]),
+        input_tokens=in_tok, output_tokens=out_tok, cost=cost)
+    return entry
+
+
+@app.route("/api/portfolio/summary/<owner>/<name>", methods=["POST"])
+@_require_auth_api
+def portfolio_summary_one(owner, name):
+    """Write ONE repo's export summary, unless the saved one is still current
+    (JSON body {"force": true} rewrites it anyway)."""
+    client = _get_github_client()
+    creds = _get_credentials()
+    if not client or not creds:
+        return jsonify({"error": NOT_CONNECTED_REMEDY}), 401
+    full = f"{owner}/{name}"
+    repo = _find_repo_by_full_name(full)
+    if not repo:
+        return jsonify({"error": f"{full} isn't in the latest scan."}), 404
+    if not creds.get("anthropic_key"):
+        return jsonify({"error": "No Anthropic API key is set, so summaries can't be written. "
+                                 "Add one in Settings, then press CHECK FOR UPDATES again "
+                                 "(fix: rejected the API key)."}), 503
+    force = bool((request.get_json(silent=True) or {}).get("force"))
+    if not force and portfolio.summary_status(repo, models.get_portfolio_summaries().get(full)) == "current":
+        return jsonify({"ok": True, "repo": full, "skipped": "current"})
+    t0 = time.monotonic()
+    try:
+        entry = _generate_portfolio_summary(client, creds, repo)
+    except gh.GitHubAuthError:
+        return jsonify({"error": GITHUB_AUTH_REMEDY}), 401
+    except gh.GitHubFetchError as e:
+        _pf_event("summary_error", repo=full, stage="github", error=str(e)[:300],
+                                   elapsed_ms=_portfolio_ms(t0))
+        return jsonify({"error": f"GitHub couldn't be read completely ({str(e)[:160]}), so no "
+                                 "summary was written. Its old summary (if any) stays, marked as "
+                                 "not current."}), 502
+    except requests.RequestException as e:
+        _pf_event("summary_error", repo=full, stage="network",
+                                   error=f"{type(e).__name__}: {str(e)[:260]}", elapsed_ms=_portfolio_ms(t0))
+        return jsonify({"error": "Couldn't reach GitHub — check your connection and retry."}), 503
+    except Exception as e:  # noqa: BLE001 - any AI failure is a readable 502, nothing saved
+        detail = _stats_redact(f"{type(e).__name__}: {str(e)}", creds)[:300]
+        _pf_event("summary_error", repo=full, stage="ai", error=detail,
+                                   elapsed_ms=_portfolio_ms(t0))
+        return jsonify({"error": _stats_ai_error(e)}), 502
+    return jsonify({"ok": True, "repo": full, "thin": entry["thin"]})
+
+
+@app.route("/portfolio/share.html", methods=["POST"])
+@_require_auth
+def portfolio_share():
+    """Download the summaries list as ONE password-protected HTML file. The
+    list is encrypted here with the password from the form (the phone
+    snapshot's AES-256-GCM / PBKDF2 code); the file holds no readable project
+    data and opens in any browser. The password is never saved or logged."""
+    import snapshot as snap
+    back = redirect(url_for("portfolio_view", tab="export") + "#pf-share")
+    if not _scan_results:
+        flash("No scan data yet — run a scan first.", "error")
+        return back
+    passphrase = request.form.get("passphrase") or ""
+    problem = snap.check_passphrase(passphrase)
+    if not problem and passphrase != (request.form.get("passphrase_again") or ""):
+        problem = "The two passwords don't match."
+    if problem:
+        _pf_event("share_rejected", reason=problem[:120])
+        flash(f"Protected page not made: {problem}", "error")
+        return back
+    public_only = request.form.get("scope") == "public"
+    _, view, _infra = _portfolio_view_data()
+    scanned = _portfolio_scanned_label()
+    body, count = portfolio.share_body_html(view, scanned, public_only=public_only)
+    if not count:
+        flash("Protected page not made: there are no projects to include.", "error")
+        return back
+    shell = snap.build_shell(
+        snap.encrypt(body, passphrase), scanned or _central_today(), allow_remember=False,
+        copy={"title": "Project portfolio", "heading": "Project portfolio",
+              "bar": "Project portfolio", "noun": "page",
+              "note": "Read-only and encrypted. It opens only with the password you were given, "
+                      "right here in this browser."},
+        hint="Enter the password you were given.")
+    if "pfx-item" in shell:  # belt and braces: the list must only exist encrypted
+        raise RuntimeError("share page contains unencrypted content")
+    st = portfolio.export_stats(view)
+    _pf_event(
+        "share_download", repos=count, public_only=public_only, bytes=len(shell.encode("utf-8")),
+        current=st["current"], changed=st["changed"], missing=st["missing"])
+    return Response(shell, mimetype="text/html; charset=utf-8", headers={
+        "Content-Disposition": f'attachment; filename="portfolio-protected-{_central_today()}.html"',
+        "Cache-Control": "no-store"})
 
 
 @app.route("/docs")

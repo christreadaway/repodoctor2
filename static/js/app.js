@@ -191,6 +191,13 @@
    *   body    - JSON body sent with every request (e.g. {force: true})
    *   title   - overlay headline (e.g. "BRIEFING")
    *   detail  - one-line explanation under the progress counter
+   *   prepare - optional function() -> Promise<targets>: a first step run
+   *             under the same overlay (e.g. a rescan) that decides the
+   *             targets. If it rejects, the error shows and nothing else runs.
+   *   prepareLabel - progress line shown while prepare runs
+   *   concurrency  - how many requests run at once (default 1)
+   *   onDone  - optional function() called instead of the page reload when
+   *             everything succeeded
    *
    * Reloads the page when every repo succeeded; if any failed, shows the
    * errors in the overlay with a RELOAD button so they can be read (and
@@ -198,8 +205,9 @@
    * repo. A session-expired error aborts the whole queue.
    */
   window.runGenerationQueue = function runGenerationQueue(opts) {
-    var targets = (opts && opts.targets) || [];
-    if (!targets.length) return;
+    opts = opts || {};
+    var targets = opts.targets || [];
+    if (!targets.length && !opts.prepare) return;
     if (document.getElementById("gen-overlay")) return;
 
     var overlay = document.createElement("div");
@@ -250,13 +258,29 @@
       cancelBtn.disabled = true;
     });
 
-    function step(i) {
-      if (cancelled || i >= targets.length) {
-        finish();
-        return;
+    // Requests run `concurrency` at a time; each worker takes the next
+    // target when its own request settles, so one slow repo never holds up
+    // the rest and one failure never kills the batch.
+    var next = 0;
+    var active = 0;
+    var settled = 0;
+    var finished = false;
+
+    function pump() {
+      var limit = Math.max(1, Math.min(opts.concurrency || 1, 8));
+      while (!cancelled && active < limit && next < targets.length) {
+        run(targets[next++]);
       }
-      var name = targets[i];
-      progressEl.textContent = (i + 1) + " of " + targets.length + " — " + name;
+      if (active === 0 && (cancelled || next >= targets.length) && !finished) {
+        finished = true;
+        finish();
+      }
+    }
+
+    function run(name) {
+      active++;
+      progressEl.textContent = Math.min(settled + active, targets.length) + " of " +
+        targets.length + " — " + name;
       postJson(opts.urlFor(name), opts.body || {})
         .then(function (data) {
           if (data && data.skipped) skipped++;
@@ -264,20 +288,23 @@
         })
         .catch(function (err) {
           errors.push(name + ": " + err.message);
-          // Auth problems will fail every remaining repo — stop now.
-          if (/session expired|log in|log out/i.test(err.message)) {
+          // Problems that will fail every remaining repo — stop now.
+          if (/session expired|log in|log out|rejected the API key|rate limited/i.test(err.message)) {
             cancelled = true;
           }
         })
         .then(function () {
-          step(i + 1);
+          active--;
+          settled++;
+          pump();
         });
     }
 
     function finish() {
       clearInterval(timer);
       if (!errors.length) {
-        window.location.reload();
+        if (opts.onDone) opts.onDone();
+        else window.location.reload();
         return;
       }
       // Done with failures: stop the "working" signals so it doesn't look stuck.
@@ -287,9 +314,10 @@
       if (titleEl) titleEl.textContent = "FINISHED WITH ERRORS";
       var foot = overlay.querySelector(".tracker-overlay-foot");
       if (foot) foot.hidden = true;
-      progressEl.textContent =
-        generated + " generated, " + skipped + " already current, " +
-        errors.length + " failed:";
+      progressEl.textContent = prepareFailed
+        ? "Nothing was changed:"
+        : generated + " generated, " + skipped + " already current, " +
+          errors.length + " failed:";
       errorsEl.hidden = false;
       errorsEl.innerHTML = errors
         .map(function (e) { return "<div>" + escapeHtml(e) + "</div>"; })
@@ -298,8 +326,25 @@
       cancelBtn.disabled = false;
     }
 
-    step(0);
+    var prepareFailed = false;
+    if (opts.prepare) {
+      progressEl.textContent = opts.prepareLabel || "Getting ready…";
+      opts.prepare()
+        .then(function (list) {
+          targets = list || [];
+          pump();
+        })
+        .catch(function (err) {
+          prepareFailed = true;
+          errors.push(err.message);
+          finished = true;
+          finish();
+        });
+    } else {
+      pump();
+    }
   };
+  window.postJson = postJson;
 
   // ---------------------------------------------------------------------------
   // 2. AI Analysis

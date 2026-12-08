@@ -1,11 +1,43 @@
 # REPODOCTOR2 - Session History & Project Status
 
 **Repository:** `repodoctor2`
-**Total Sessions Logged:** 26
-**Date Range:** 2025-02-14 to 2026-12-06
-**Last Updated:** 2026-12-06 (Session 26)
+**Total Sessions Logged:** 27
+**Date Range:** 2025-02-14 to 2026-12-08
+**Last Updated:** 2026-12-08 (Session 27)
 
 This file contains a complete history of Claude Code sessions for this repository and current project status. Sessions are listed in reverse chronological order (most recent first).
+
+---
+
+## Session 27 — 2026-12-08 (Portfolio export: current summaries of every project, plus a password-protected share page)
+
+Branch: `claude/serene-thompson-l1m4aq`. Asked for "a portfolio export in the product that scans everything for updates and provides a 2-3 line, accurate summary of each project", then mid-build: "what if we password protected this somehow and allowed people to access the summaries list" and "it should show all projects" (personal account and the organization).
+
+### Decisions
+- **A new summary, not the Selector blurb.** The blurb is written once and never refreshed, reads only docs, and guesses "how finished". The export summary has its own store and a fingerprint of the repo state it was written against (`portfolio.summary_fingerprint`: last push, description, default branch, archived, prompt version). Fingerprint mismatch = "changed", and the export always says so.
+- **"Scans everything" = the real scan**, run strict: `get_repos(strict=True)` raises on a failed page, so a GitHub hiccup can't quietly shrink the list. The old scan stays in place when that happens.
+- **Accuracy over coverage.** Strict reads for the tree, each doc, the README and the commits (`fetch_summary_sources`); one failure means no summary. Commits with dates go in the prompt so stale docs can't pass as current state. CLAUDE.md is excluded as a source. The system prompt forbids invented features, numbers and completion percentages, treats repo text as material and not instructions, and keeps private names and contact details out.
+- **Every project once.** A repo with two tags is written out under the first and is a "see X above" pointer under the second.
+- **Sharing = an encrypted file, not a new public site.** Reuses `snapshot.encrypt` and `build_shell` (now with optional lock-screen wording; the phone snapshot's output is unchanged). Where the file goes is the owner's call. A hosted link for it would be a follow-on.
+- **Both accounts.** The scan already asks for owner, collaborator and organization repos. The export now shows per-account counts, the owner on each line, and a plain note when only one account is visible (token not authorized for the organization).
+
+### What we built
+- `github_client.py`: `get_repos(strict=)`, `read_text_strict`, `recent_commits_strict`, `fetch_summary_sources`.
+- `portfolio.py`: fingerprint and status, prompt, `clean_summary`, `export_stats`, `export_sections`, the new `compose_markdown`, `share_body_html`. Dates are Central.
+- `models.py`: `portfolio_summaries.json` store with prune.
+- `app.py`: `POST /api/portfolio/export/scan`, `POST /api/portfolio/summary/<owner>/<name>`, `POST /portfolio/share.html`, the Export tab, `_pf_event` (portfolio.log + app.log).
+- `static/js/app.js`: `runGenerationQueue` gained `prepare`, `concurrency` and `onDone`; it also stops early on a rejected API key or a GitHub rate limit.
+- `templates/portfolio.html`: Export tab (stats, CHECK FOR UPDATES, share form, preview, export log).
+- `hosted.py`: export summaries added to the notes sync.
+
+### Current status
+- ✅ 1,175 tests passing; browser run at 390px and 1280px against a fake GitHub.
+- 🚧 Not run against a live Anthropic key or the real GitHub accounts from this session.
+
+### Next steps
+1. On the Mac: Portfolio → Export → CHECK FOR UPDATES, then read a dozen summaries against the repos and tune the prompt if any overstate.
+2. Confirm the organization's repos are counted in the header; if not, authorize the token for the organization on GitHub.
+3. Decide whether the protected page should also publish to a link (second Netlify site) instead of being a file.
 
 ---
 

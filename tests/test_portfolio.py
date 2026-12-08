@@ -102,14 +102,15 @@ class TestPureFunctions(unittest.TestCase):
         md = portfolio.compose_markdown(v, [], "chris", "2026-10-26")
         self.assertIn("# Project portfolio", md)
         self.assertIn("## Church (1)", md)
-        self.assertIn("- **a** — Does a.", md)
+        self.assertIn("- **a** (private) — Does a.", md)
+        self.assertIn("short description only", md)  # never passed off as a full summary
 
 
 class TestRoutes(unittest.TestCase):
 
     PATHS = ("GROUPS_PATH", "PREFS_PATH", "_LEGACY_PREFS_PATH", "PORTFOLIO_SUGGESTIONS_PATH",
              "INFRA_HOMES_PATH", "PORTFOLIO_LOG_PATH", "INFLIGHT_PATH", "COMPONENTS_PATH",
-             "SELECTOR_BLURBS_PATH", "SUMMARIES_PATH")
+             "SELECTOR_BLURBS_PATH", "SUMMARIES_PATH", "PORTFOLIO_SUMMARIES_PATH")
 
     def setUp(self):
         import app as app_module
