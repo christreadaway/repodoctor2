@@ -1,0 +1,65 @@
+# RepoDoctor hosted site: rebuilds your passphrase-locked RepoDoctor copy on
+# Netlify about every two hours, and whenever you press RUN NOW in
+# Settings -> Hosted site (or "Run workflow" on this repo's Actions tab).
+#
+# It needs ONE secret, REPODOCTOR_HOSTED, made by RepoDoctor on your Mac
+# (Settings -> Hosted site). It lives in the "hosted-site" environment,
+# which RepoDoctor limits to the default branch, so only runs of this file
+# from main can read it: a workflow pushed on another branch can't. Without
+# the secret, every run just says "not set up" and stops. This repo is
+# public, so the run's log is public: hosted_build.py prints only step names
+# and counts. The detailed log is encrypted with your passphrase and saved
+# as the "hosted-log" artifact (and in the site's Status view).
+#
+# The job holds your tokens, so it installs only the exact, hash-checked
+# packages in requirements-hosted.txt (never a new release on its own).
+name: Hosted site
+
+on:
+  schedule:
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-site
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment: hosted-site
+    timeout-minutes: 30
+    steps:
+      - name: Check out RepoDoctor
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-hosted.txt
+
+      - name: Install RepoDoctor's dependencies
+        run: python -m pip install --disable-pip-version-check --quiet --require-hashes -r requirements-hosted.txt
+
+      - name: Build and publish the hosted site
+        env:
+          REPODOCTOR_HOSTED: ${{ secrets.REPODOCTOR_HOSTED }}
+          RD_TRIGGER: ${{ github.event_name }}
+          RD_LOG_OUT: ${{ runner.temp }}/hosted-log
+        run: python hosted_build.py
+
+      - name: Save the encrypted build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hosted-log
+          path: ${{ runner.temp }}/hosted-log/
+          retention-days: 7
+          if-no-files-found: ignore

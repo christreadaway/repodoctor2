@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}RepoDoctor — Hosted site build log{% endblock %}
+{% block content %}
+{# The latest GitHub run's detailed log. On GitHub it's ciphertext (the repo
+   is public); it was downloaded and decrypted here with the passphrase. #}
+<div class="page-header">
+    <div class="page-header-title">
+        <h1>Hosted site build log</h1>
+    </div>
+    <div class="page-actions">
+        <button type="button" class="btn btn-primary" id="copy-hosted-log">COPY FOR CLAUDE CODE</button>
+        <a href="{{ run_url }}" class="btn btn-secondary" target="_blank" rel="noopener noreferrer">OPEN RUN ON GITHUB</a>
+    </div>
+</div>
+<div class="settings-grid">
+<div class="settings-card settings-card-wide">
+    <p class="text-secondary">From GitHub's latest finished rebuild{% if run_number %} (#{{ run_number }}{% if created_at %}, {{ created_at|central_time }}{% endif %}){% elif created_at %} ({{ created_at|central_time }}){% endif %}. Something wrong? Click
+        COPY FOR CLAUDE CODE and paste it into a Claude Code session on RepoDoctor. It has no tokens or passphrase in it.</p>
+    <textarea id="hosted-log-text" class="debug-log" rows="28" readonly spellcheck="false">{{ log_text or '(the log is empty)' }}</textarea>
+    <p class="mt-sm"><a href="{{ url_for('settings') }}#hosted">&larr; Back to Settings</a></p>
+</div>
+</div>
+<script>
+(function () {
+  var btn = document.getElementById("copy-hosted-log"), ta = document.getElementById("hosted-log-text");
+  if (btn && ta) btn.addEventListener("click", function () {
+    copyToClipboard("Here is RepoDoctor's hosted site build log (GitHub Actions run, decrypted on my Mac):\n\n```\n" +
+                    ta.value + "\n```", btn);
+  });
+})();
+</script>
+{% endblock %}

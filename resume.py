@@ -87,9 +87,18 @@ def _repo_groups(repo_name: str, groups: dict, categories: dict) -> list[str]:
 
 def build_packet(client, repo: dict, *, summary: dict | None, brief: dict | None,
                  blurb: dict | None, tracker: dict | None, groups: dict,
-                 categories: dict, history: dict | None = None) -> dict:
+                 categories: dict, history: dict | None = None,
+                 inflight_items: list[dict] | None = None,
+                 recent_sessions: list[dict] | None = None,
+                 recent_label: str = "",
+                 inflight_failed: bool = False, sessions_failed: bool = False) -> dict:
     """Gather everything for one repo. GitHub failures in any one section are
-    logged and leave that section empty rather than failing the packet."""
+    logged and leave that section empty rather than failing the packet.
+
+    inflight_items / recent_sessions: this repo's rows when the caller has
+    already read them (the hosted site reads every repo's branches and
+    sessions once, then builds many packets); None means read them here.
+    recent_sessions must come from recent_window() so the label is true."""
     owner, name = repo["owner"], repo["name"]
     ref = repo.get("default_branch", "main")
     full_name = f"{owner}/{name}"
@@ -122,30 +131,43 @@ def build_packet(client, repo: dict, *, summary: dict | None, brief: dict | None
         "built_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
 
-    try:
-        packet["inflight"] = inflight.gather_repo_inflight(client, repo)
-    except gh.GitHubAuthError:
-        raise
-    except Exception as e:  # noqa: BLE001
-        logger.warning("resume: inflight failed for %s: %s", full_name, e)
-        packet["errors"].append(f"Open branches unavailable: {e}")
-        packet["inflight_failed"] = True
+    if inflight_items is not None:
+        packet["inflight"] = list(inflight_items)
+        if inflight_failed:
+            packet["inflight_failed"] = True
+            packet["errors"].append("Open branches unavailable: GitHub couldn't be read for this repo.")
+    else:
+        try:
+            packet["inflight"] = inflight.gather_repo_inflight(client, repo)
+        except gh.GitHubAuthError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            logger.warning("resume: inflight failed for %s: %s", full_name, e)
+            packet["errors"].append(f"Open branches unavailable: {e}")
+            packet["inflight_failed"] = True
 
-    try:
-        window = recent_window()
-        failed: list[str] = []
-        packet["recent_sessions"] = sessions.gather_sessions(client, [repo], window,
-                                                             failures=failed)[:8]
-        packet["recent_label"] = window.label
-        if failed:
+    if recent_sessions is not None:
+        packet["recent_sessions"] = list(recent_sessions)[:8]
+        packet["recent_label"] = recent_label or recent_window().label
+        if sessions_failed:
             packet["sessions_failed"] = True
             packet["errors"].append("Recent sessions unavailable: GitHub couldn't be read for this repo.")
-    except gh.GitHubAuthError:
-        raise
-    except Exception as e:  # noqa: BLE001
-        logger.warning("resume: sessions failed for %s: %s", full_name, e)
-        packet["errors"].append(f"Recent sessions unavailable: {e}")
-        packet["sessions_failed"] = True
+    else:
+        try:
+            window = recent_window()
+            failed: list[str] = []
+            packet["recent_sessions"] = sessions.gather_sessions(client, [repo], window,
+                                                                 failures=failed)[:8]
+            packet["recent_label"] = window.label
+            if failed:
+                packet["sessions_failed"] = True
+                packet["errors"].append("Recent sessions unavailable: GitHub couldn't be read for this repo.")
+        except gh.GitHubAuthError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            logger.warning("resume: sessions failed for %s: %s", full_name, e)
+            packet["errors"].append(f"Recent sessions unavailable: {e}")
+            packet["sessions_failed"] = True
 
     try:
         # README whenever there's no status AND no notes to show — a repo

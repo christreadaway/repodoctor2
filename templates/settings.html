@@ -103,7 +103,7 @@
     <!-- Debug log -->
     <div class="settings-card settings-card-wide">
         <h2>Debug log</h2>
-        <p class="text-secondary">Everything the app logs (requests, warnings, errors) goes to <code>data/logs/app.log</code>, rotated at 2 MB. The last {{ app_log_tail|length }} lines are below. Hit a bug? Click COPY FOR CLAUDE CODE and paste it into your next session. Per-feature event logs (one JSON line per event) live beside it: tracker, briefing, sessions, summaries, selector, inflight, resume, components, activity (Stats), nextup (Do next + Weekly review), health, snapshot (phone snapshot).</p>
+        <p class="text-secondary">Everything the app logs (requests, warnings, errors) goes to <code>data/logs/app.log</code>, rotated at 2 MB. The last {{ app_log_tail|length }} lines are below. Hit a bug? Click COPY FOR CLAUDE CODE and paste it into your next session. Per-feature event logs (one JSON line per event) live beside it: tracker, briefing, sessions, summaries, selector, inflight, resume, components, activity (Stats), nextup (Do next + Weekly review), health, snapshot (phone snapshot), hosted (hosted site: turn on, notes sync, RUN NOW, CHECK; GitHub's own build log is under VIEW BUILD LOG in Hosted site).</p>
         <textarea id="app-log-tail" class="debug-log" rows="12" readonly spellcheck="false">{% if app_log_tail %}{{ app_log_tail|join('\n') }}{% else %}(no log lines yet){% endif %}</textarea>
         <div class="debug-log-actions">
             <button type="button" class="btn btn-secondary btn-sm" id="copy-app-log">COPY FOR CLAUDE CODE</button>
@@ -271,6 +271,135 @@
         </details>
         {% else %}
         </div>
+        {% endif %}
+    </div>
+
+    <!-- Hosted site (GitHub rebuilds the phone snapshot on a schedule) -->
+    <div class="settings-card settings-card-wide" id="hosted">
+        <h2>Hosted site</h2>
+        {% set host_msgs = [] %}
+        {% for category, message in get_flashed_messages(with_categories=true) %}
+            {% if category.startswith('hosted-') %}{% set _ = host_msgs.append((category[7:], message)) %}{% endif %}
+        {% endfor %}
+        {% if host_msgs %}
+        <div class="snapshot-messages" role="status" aria-live="polite">
+            {% for category, message in host_msgs %}
+            <div class="flash flash-{{ category }}">{{ message }}</div>
+            {% endfor %}
+        </div>
+        {% endif %}
+        <p class="text-secondary">Keep your phone copy current with this Mac switched off. <strong>GitHub rebuilds it about every
+            two hours</strong> (and whenever you press RUN NOW) from your repos plus the notes this Mac syncs: tags and groups,
+            trackers, and AI summaries and recaps. Same link and passphrase as the phone snapshot, with more on it: Where you
+            left off, In flight, a Resume packet for each active project, and a Status page with the build log. It's
+            read-only: you still make changes here.</p>
+        {% set hs = hosted or {} %}
+        {% if hs.on %}
+        <div class="credential-status">
+            <div class="cred-item"><span class="status-ok">&#10003;</span>
+                <span>On. GitHub rebuilds it from <a href="{{ hosted_actions_url }}" target="_blank" rel="noopener">{{ hs.repo }}</a> about every two hours.</span></div>
+            {% set lc = hs.last_check or {} %}
+            {% set latest = (lc.runs or [none])[0] %}
+            {% if latest %}
+            {% set icon = {'good': ('status-ok', '&#10003;'), 'bad': ('status-warn', '&#9888;'), 'warn': ('status-warn', '&#9888;'), 'busy': ('status-warn', '&#8635;')}.get(latest.tone, ('text-secondary', '&ndash;')) %}
+            <div class="cred-item"><span class="{{ icon[0] }}">{{ icon[1]|safe }}</span>
+                <span>Latest rebuild{% if latest.number %} #{{ latest.number }}{% endif %}{% if latest.created_at %}, started {{ latest.created_at|central_time }}{% endif %}{% if latest.trigger %} {{ latest.trigger }}{% endif %}: <strong>{{ latest.label }}</strong>{% if latest.url %} (<a href="{{ latest.url }}" target="_blank" rel="noopener">on GitHub</a>){% endif %}.
+                    <span class="text-secondary">Checked {{ lc.at|central_time }}.</span></span></div>
+            {% elif hs.last_run_requested_at %}
+            <div class="cred-item"><span class="text-secondary">&ndash;</span>
+                <span>RUN NOW pressed {{ hs.last_run_requested_at|central_time }}. Press CHECK in a few minutes to see how it went.</span></div>
+            {% else %}
+            <div class="cred-item"><span class="text-secondary">&ndash;</span>
+                <span>No rebuild checked yet. After the setup key is in GitHub, press RUN NOW, wait about 5 minutes, then CHECK.</span></div>
+            {% endif %}
+            {% if lc.workflow_state and lc.workflow_state != 'active' %}
+            <div class="cred-item"><span class="status-warn">&#9888;</span>
+                <span>GitHub has paused the automatic rebuilds (it does this after 60 days without activity in the repo). RUN NOW turns them back on.</span></div>
+            {% endif %}
+            <div class="cred-item"><span class="{{ 'status-ok' if hs.notes_synced_at and not hs.notes_error else 'status-warn' }}">{{ '&#10003;'|safe if hs.notes_synced_at and not hs.notes_error else '&#9888;'|safe }}</span>
+                <span>{% if hs.notes_synced_at %}Notes synced {{ hs.notes_synced_at|central_time }}{% if hs.notes_bytes %} ({{ [1, (hs.notes_bytes / 1024)|round|int]|max }} KB, encrypted){% endif %}.{% else %}Notes not synced yet.{% endif %}
+                    <span class="text-secondary">They sync after each scan and publish, and on RUN NOW.</span>{% if hs.notes_error %} Last sync failed: {{ hs.notes_error }}{% endif %}</span></div>
+            {% if hs.paused_for_key %}
+            <div class="cred-item"><span class="status-warn">&#9888;</span>
+                <span>GitHub's rebuilds are paused: your passphrase or site changed, and GitHub still has the old setup key. Open <strong>Show the setup key again</strong> below, replace the {{ hosted_secret_name }} secret on GitHub, then RUN NOW.</span></div>
+            {% endif %}
+            {% set sec = hosted_secret or {} %}
+            {% if sec.state == 'missing' %}
+            <div class="cred-item"><span class="status-warn">&#9888;</span>
+                <span>GitHub doesn't have your setup key yet (checked {{ sec.checked_at|central_time }}). Open <strong>Show the setup key again</strong> below and add it as {{ hosted_secret_name }}.</span></div>
+            {% elif sec.state == 'stale' %}
+            <div class="cred-item"><span class="status-warn">&#9888;</span>
+                <span>GitHub has an older setup key (saved {{ sec.updated_at|central_time }}). Open <strong>Show the setup key again</strong> below and replace the {{ hosted_secret_name }} secret.</span></div>
+            {% elif sec.state == 'ok' and hosted_key_status != 'changed' and not hs.paused_for_key %}
+            <div class="cred-item"><span class="status-ok">&#10003;</span>
+                <span>GitHub has your setup key{% if sec.updated_at %} (saved {{ sec.updated_at|central_time }}){% endif %}{% if sec.scope == 'environment' %}, readable only by runs from your main branch{% elif sec.scope == 'repo' %}, as a repository secret{% endif %}.</span></div>
+            {% endif %}
+            {% if hosted_key_status == 'changed' and not hs.paused_for_key %}
+            <div class="cred-item"><span class="status-warn">&#9888;</span>
+                <span>Your setup key changed since you put it in GitHub (new passphrase, token or site), so GitHub's rebuilds will fail. Open <strong>Show the setup key again</strong> below and replace the {{ hosted_secret_name }} secret.</span></div>
+            {% endif %}
+            {% if hosted_problem %}
+            <div class="cred-item"><span class="status-warn">&#9888;</span>
+                <span>{{ hosted_problem }} GitHub keeps rebuilding on its own meanwhile; RUN NOW, VIEW BUILD LOG and the setup key need it.</span></div>
+            {% endif %}
+        </div>
+        <div class="snapshot-actions">
+            {% if not hosted_problem %}
+            <form method="POST" action="{{ url_for('hosted_run') }}" class="inline-form">
+                <button type="submit" class="btn btn-primary" data-loading-text="STARTING…">RUN NOW</button>
+            </form>
+            {% endif %}
+            <form method="POST" action="{{ url_for('hosted_check') }}" class="inline-form">
+                <button type="submit" class="btn btn-secondary" data-loading-text="CHECKING…">CHECK</button>
+            </form>
+            {% if not hosted_problem %}
+            <a href="{{ url_for('hosted_log') }}" class="btn btn-secondary" title="The latest GitHub run's detailed log, decrypted here">VIEW BUILD LOG</a>
+            {% endif %}
+            <form method="POST" action="{{ url_for('hosted_turn_off') }}" class="inline-form"
+                  data-confirm="Turn off the hosted site? GitHub stops rebuilding it and your synced notes are deleted. Your phone link keeps the last copy.">
+                <input type="hidden" name="reset_token" value="{{ reset_token }}">
+                <button type="submit" class="btn btn-danger" data-loading-text="TURNING OFF…">TURN OFF</button>
+            </form>
+        </div>
+        {% if not hosted_problem %}
+        <details class="mt-sm" {% if hosted_key_status == 'changed' %}open{% endif %}>
+            <summary class="text-secondary">Show the setup key again (after a new passphrase or token)</summary>
+            <form method="POST" action="{{ url_for('hosted_key') }}" autocomplete="off" class="mt-sm">
+                <div class="form-group">
+                    <label for="hosted_key_password">App password</label>
+                    <input type="password" id="hosted_key_password" name="password" required autocomplete="current-password"
+                           placeholder="The password you unlock RepoDoctor with">
+                </div>
+                <button type="submit" class="btn btn-secondary">SHOW SETUP KEY</button>
+            </form>
+        </details>
+        {% endif %}
+        {% else %}
+        <ol class="snapshot-steps">
+            <li>Set up the phone snapshot above (the hosted site publishes to the same site, with the same link and passphrase).</li>
+            <li>On GitHub, merge the branch with this feature into <strong>main</strong>: GitHub only runs the rebuild from main.</li>
+            <li>Check the repo below, enter your app password and click <strong>TURN ON</strong>. RepoDoctor checks GitHub, syncs your notes, and shows a setup key.</li>
+            <li>Paste that key into GitHub as a secret named <strong>{{ hosted_secret_name }}</strong> (the next page links straight to the right GitHub page), then press <strong>RUN NOW</strong>.</li>
+        </ol>
+        {% if hosted_problem %}
+        <p class="text-secondary status-warn">{{ hosted_problem }}</p>
+        {% else %}
+        <form method="POST" action="{{ url_for('hosted_turn_on') }}" autocomplete="off" class="mt-sm">
+            <div class="form-group">
+                <label for="hosted_repo">Your RepoDoctor repo on GitHub</label>
+                <input type="text" id="hosted_repo" name="repo" value="{{ hosted_repo_guess }}" required
+                       placeholder="yourname/repodoctor2" autocomplete="off" spellcheck="false">
+                <span class="form-hint">Where GitHub runs the rebuild. Filled in from this folder's git settings; change it only if it's wrong.</span>
+            </div>
+            <div class="form-group">
+                <label for="hosted_password">App password</label>
+                <input type="password" id="hosted_password" name="password" required autocomplete="current-password"
+                       placeholder="The password you unlock RepoDoctor with">
+                <span class="form-hint">The setup key holds your GitHub token, Netlify token and snapshot passphrase. GitHub stores secrets encrypted and hides them in logs; the build prints only step names and counts.</span>
+            </div>
+            <button type="submit" class="btn btn-primary" data-loading-text="TURNING ON…">TURN ON</button>
+        </form>
+        {% endif %}
         {% endif %}
     </div>
 

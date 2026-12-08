@@ -51,3 +51,24 @@
 {% macro failed_note(names) -%}
 <p class="sn-note">GitHub couldn't be read for {{ names|join(', ') }}, so {{ 'it is' if names|length == 1 else 'they are' }} left out here. That isn't a claim that nothing happened there.</p>
 {%- endmacro %}
+
+
+{# The action row under a Left off / In flight / packet row: OPEN SESSION,
+   the PR or branch on GitHub, this project's Resume packet, and when. #}
+{% macro row_actions(x) -%}
+{%- set su = x.session_url|safe_session_url -%}
+{%- set pr = x.pr or {} -%}
+{%- set meta = [] -%}
+{%- if x.when %}{% set _ = meta.append(x.when) %}{% endif -%}
+{%- if x.commits %}{% set _ = meta.append(x.commits|plural('commit')) %}{% endif -%}
+{%- if x.age %}{% set _ = meta.append(x.age) %}{% endif -%}
+{%- if su or pr.url or x.branch_url or x.packet or meta %}
+<div class="sn-actions">
+  {% if su %}{{ session_link(su) }}{% endif %}
+  {% if pr.url %}<a class="sn-btn" href="{{ pr.url }}" target="_blank" rel="noopener noreferrer">PR{% if pr.number is not none %} #{{ pr.number }}{% endif %}{% if pr.state and pr.state != 'open' %} ({{ pr.state }}){% endif %} <span aria-hidden="true">&#8599;</span><span class="sn-sr"> (opens in a new tab)</span></a>
+  {% elif x.branch_url %}<a class="sn-btn" href="{{ x.branch_url }}" target="_blank" rel="noopener noreferrer">BRANCH <span aria-hidden="true">&#8599;</span><span class="sn-sr"> (opens in a new tab)</span></a>{% endif %}
+  {% if x.packet %}<a class="sn-btn" href="#{{ x.packet }}">RESUME PACKET</a>{% endif %}
+  {% if meta %}<span class="sn-age">{{ meta|join(' · ') }}</span>{% endif %}
+</div>
+{%- endif %}
+{%- endmacro %}

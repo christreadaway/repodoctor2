@@ -191,6 +191,7 @@ def realistic_data(adversarial=False, extra_items=0, extra_repos=0):
         ]},
     ]
     return {
+        "built_at": NOW.isoformat(),
         "built_label": "Nov 09, 2026 12:00 PM CST",
         "inflight_gathered_at": iso(0, hours=2),
         "activity_fetched_at": iso(2),

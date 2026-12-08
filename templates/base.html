@@ -57,14 +57,16 @@
             </form>
         </div>
         {% endif %}
-        {# Phone-snapshot messages ("snapshot-<category>") render inside the
-           Settings card where its redirect lands (snapshot_inline_flash);
-           anywhere else they show here like any other message. #}
+        {# Phone-snapshot and hosted-site messages ("snapshot-<category>",
+           "hosted-<category>") render inside their Settings card where the
+           redirect lands (snapshot_inline_flash); anywhere else they show
+           here like any other message. #}
         {% with messages = get_flashed_messages(with_categories=true) %}
         {% set top_messages = [] %}
         {% for category, message in messages %}
-            {% if not (snapshot_inline_flash and category.startswith('snapshot-')) %}
-            {% set _ = top_messages.append((category[9:] if category.startswith('snapshot-') else category, message)) %}
+            {% set card_msg = category.startswith('snapshot-') or category.startswith('hosted-') %}
+            {% if not (snapshot_inline_flash and card_msg) %}
+            {% set _ = top_messages.append((category.split('-', 1)[1] if card_msg else category, message)) %}
             {% endif %}
         {% endfor %}
         {% if top_messages %}
