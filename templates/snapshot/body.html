@@ -27,6 +27,7 @@
    #hash points into (the first one by default) and marks its tab. Without
    the shell every section simply shows, one after another. #}
 <nav class="sn-nav" aria-label="Snapshot sections">
+  {% if v.focus.present %}<a href="#sn-focus" data-nav="sn-focus">Focus</a>{% endif %}
   <a href="#sn-next" data-nav="sn-next">Do next</a>
   <a href="#sn-left" data-nav="sn-left">Left off</a>
   <a href="#sn-flight" data-nav="sn-flight">In flight</a>
@@ -35,6 +36,44 @@
   <a href="#sn-portfolio" data-nav="sn-portfolio">Portfolio</a>
   <a href="#sn-projects" data-nav="sn-projects">Projects</a>
 </nav>
+
+{# 0. Focus digest (read only; a saved copy of the Mac's Focus tasks) -------- #}
+{% set fd = v.focus %}
+{% if fd.present %}
+<section class="sn-section" id="sn-focus" data-view aria-labelledby="sn-focus-h">
+  <div class="sn-head">
+    <h2 id="sn-focus-h">Focus</h2>
+    <span class="sn-n">{{ fd.project_count }} / {{ fd.limit }} projects · {{ fd.action_count|plural('action') }}</span>
+  </div>
+  <p class="sn-foot-note">Saved copy of your Focus tasks{% if fd.saved %} as of {{ fd.saved }}{% endif %}. Not live: changes on your Mac after that aren't here.{% if fd.as_of %} Branches read {{ fd.as_of }}{% if not fd.complete %} (incomplete){% endif %}.{% endif %}</p>
+  {% if fd.picks %}
+  <h3 class="sn-h3">Worth your time</h3>
+  <ol class="sn-list">
+    {% for x in fd.picks %}
+    <li class="sn-item"><div class="sn-item-head"><strong class="sn-repo">{{ x.repo or 'Idea' }}</strong> <span class="sn-age">{{ x.type }}{% if x.minutes is not none %} · {{ x.minutes }} min{% endif %} · {{ x.ref }}</span></div>
+      <p class="sn-title">{{ x.title }}</p>{% if x.reason %}<p class="sn-why">{{ x.reason }}</p>{% endif %}</li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+  {% if fd.dates %}
+  <h3 class="sn-h3">Dates to protect</h3>
+  <ol class="sn-list">
+    {% for x in fd.dates %}
+    <li class="sn-item"><p class="sn-title">{{ x.title }}</p><p class="sn-why">{{ x.date }}{% if x.days is not none %} · {% if x.days < 0 %}{{ -x.days }} day{{ 's' if x.days != -1 }} overdue{% elif x.days == 0 %}today{% else %}in {{ x.days }} day{{ 's' if x.days != 1 }}{% endif %}{% endif %}{% if x.at_risk %} · at risk{% endif %}</p></li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+  {% if fd.with_agent %}
+  <h3 class="sn-h3">With Claude</h3>
+  <ol class="sn-list">
+    {% for x in fd.with_agent %}
+    <li class="sn-item"><p class="sn-title">{{ x.title }}</p><p class="sn-why">{{ x.status or 'Sent' }}{% if x.observed %} · read {{ x.observed }}{% endif %}</p></li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+  {% if fd.unknown_estimates %}<p class="sn-foot-note">{{ fd.known_minutes }} min known · {{ fd.unknown_estimates|plural('task') }} without an estimate.</p>{% endif %}
+</section>
+{% endif %}
 
 {# 1. Do next -------------------------------------------------------------- #}
 {% set dn = v.do_next %}

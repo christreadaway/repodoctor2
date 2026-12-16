@@ -79,6 +79,12 @@
 
 <div class="focus-head">
     <h2 id="focus-title">What deserves your time?</h2>
+    <form method="POST" action="{{ url_for('focus_refresh') }}" class="inline-form" id="focus-refresh-form">
+        {{ hidden() }}<input type="hidden" name="force" value="1">
+        {% if fs.selected %}<input type="hidden" name="task" value="{{ fs.selected.id }}">{% endif %}
+        <button type="submit" class="btn btn-sm btn-outline" data-loading-text="READING…" title="Read linked PRs and Claude's reports from GitHub">REFRESH REPORTS</button>
+        {% if fs.last_refresh_at %}<span class="focus-muted">read {{ fs.last_refresh_at|central_time }}</span>{% endif %}
+    </form>
     <div class="focus-budget" role="group" aria-label="Time you have">
         <span class="focus-muted">I have</span>
         {% for n in (5, 20, 60) %}
@@ -136,6 +142,31 @@
         </dl>
         {% if card.checkpoint.text %}<p class="focus-muted">Saved checkpoint{% if card.checkpoint.at %} {{ card.checkpoint.at|central_time }}{% endif %}{% if card.checkpoint.machine %} on {{ card.checkpoint.machine }}{% endif %}: {{ card.checkpoint.text }}</p>{% endif %}
 
+        {% set ev = fs.evidence.get(t.id) or {} %}
+        {% set rep = ev.report %}
+        {% if fs.agent_status.get(t.id) %}<p class="focus-agent"><span class="focus-tag {{ 'focus-amber' if fs.agent_status[t.id] == 'No recent update' else '' }}">{{ fs.agent_status[t.id] }}</span>{% if t.handed_off_at %} <span class="focus-muted">sent {{ t.handed_off_at|central_time }}</span>{% endif %}{% if fs.agent_status[t.id] == 'No recent update' and ev.pr and ev.pr.url %} · <a href="{{ ev.pr.url }}" target="_blank" rel="noopener">Check PR #{{ ev.pr.number }} ↗</a>{% endif %}</p>{% endif %}
+        {% if rep %}
+        <div class="focus-report" aria-label="Report from Claude">
+            <p class="focus-note">Report from Claude on {% if ev.pr and ev.pr.url %}<a href="{{ ev.pr.url }}" target="_blank" rel="noopener">PR #{{ ev.pr.number }} ↗</a>{% else %}the linked PR{% endif %}{% if ev.pr and ev.pr.lifecycle == 'draft' %} (draft, not ready to merge){% endif %} · read {{ ev.observed_at|central_time }}. This is what Claude said, not something RepoDoctor checked.</p>
+            <dl class="focus-return">
+                {% if rep.status %}<dt>Status</dt><dd>{{ rep.status }}</dd>{% endif %}
+                {% if rep.completed %}<dt>Completed</dt><dd>{{ rep.completed }}</dd>{% endif %}
+                {% if rep.tests %}<dt>Tests (reported)</dt><dd>{% if rep.tests_stale %}Previous revision passed {{ rep.tests.passed }}, failed {{ rep.tests.failed }}. The branch moved after {{ rep.tested_sha[:7] }}, so these results are for older code.{% else %}Passed {{ rep.tests.passed }}, failed {{ rep.tests.failed }}, skipped {{ rep.tests.skipped }}{% if rep.tested_sha %} on {{ rep.tested_sha[:7] }}{% endif %}.{% endif %}</dd>{% endif %}
+                {% if ev.ci and ev.ci.state != 'none' %}<dt>CI (verified)</dt><dd>{{ {'success': 'Passed on the current head', 'failure': 'Failed on the current head', 'pending': 'Still running'}[ev.ci.state] }}, read from GitHub.</dd>{% endif %}
+                {% if rep.remaining %}<dt>Remaining</dt><dd>{{ rep.remaining }}</dd>{% endif %}
+                {% if rep.decision_needed %}<dt>Decision needed</dt><dd class="focus-next">{{ rep.decision_needed }}</dd>{% endif %}
+                {% if rep.next %}<dt>Suggested next</dt><dd>{{ rep.next }}{% if rep.next_minutes %} ({{ rep.next_minutes }} min){% endif %}</dd>{% endif %}
+            </dl>
+        </div>
+        {% endif %}
+        {% for p in ev.link_prompts or [] %}
+        <form method="POST" action="{{ url_for('focus_task_action', task_id=t.id, action='link') }}" class="focus-undo">
+            {{ hidden(t) }}<input type="hidden" name="number" value="{{ p.number }}">
+            <span>Link this PR? <a href="{{ p.url }}" target="_blank" rel="noopener">#{{ p.number }} {{ p.title }} ↗</a> mentions {{ t.ref }}{% if p.why == 'fork' %}, but it comes from a fork{% elif p.why == 'claimed' %}, but another task already claims it{% elif p.why == 'branch' %}, but on a different branch{% elif p.why == 'several' %}, as do other PRs{% endif %}.</span>
+            {% if p.why != 'claimed' %}<button type="submit" class="btn btn-sm btn-outline">LINK IT</button>{% endif %}
+        </form>
+        {% endfor %}
+
         <div class="focus-actions">
             {% if t.session_urls %}{{ open_session(t.session_urls[0]) }}{% endif %}
             <button type="button" class="btn btn-sm btn-outline js-copy-prompt" data-prompt="{{ fs.handoff }}" title="Copy the assignment for Claude Code on the web">COPY HANDOFF</button>
@@ -156,8 +187,9 @@
             {% endif %}
         </div>
 
-        <details class="focus-panel" {% if t.action_type == 'decision' %}open{% endif %}>
-            <summary>{{ 'Answer the question' if t.action_type == 'decision' else 'Record a decision' }}</summary>
+        {% set asked = t.action_type == 'decision' or (rep and rep.decision_needed) %}
+        <details class="focus-panel" {% if asked %}open{% endif %}>
+            <summary>{{ 'Answer the question' if asked else 'Record a decision' }}</summary>
             <form method="POST" action="{{ url_for('focus_task_action', task_id=t.id, action='decide') }}" class="focus-form">
                 {{ hidden(t) }}
                 <label for="dec-{{ t.id }}">Decision</label>
@@ -316,7 +348,7 @@
         {% for t in r.with_agent %}
             {% set ev = fs.evidence.get(t.id) %}
             <li><a href="{{ url_for('do_next', task=t.id) }}#focus">{{ t.title }}</a>
-                <span class="focus-muted">{% if ev and ev.report %}Report {{ ev.report.observed_at|central_time }}{% if ev.report.status %}: {{ ev.report.status }}{% endif %}{% elif ev and ev.pr %}{{ ev.changes|first }}{% elif t.handed_off_at %}Sent {{ t.handed_off_at|central_time }} · start unconfirmed{% endif %}{% if ev and ev.no_recent_update %} · No recent update{% endif %}</span></li>
+                <span class="focus-muted">{{ fs.agent_status.get(t.id, '') }}{% if ev and ev.report and ev.report.status %}: {{ ev.report.status }}{% elif ev and ev.pr %} · {{ ev.changes|first }}{% endif %}{% if ev and ev.observed_at %} · read {{ ev.observed_at|central_time }}{% endif %}</span></li>
         {% endfor %}
         </ul>
     </details>
@@ -415,4 +447,32 @@
     </details>
 </aside>
 </div>
+<p class="focus-warn" id="focus-news" hidden>New activity on your tasks. <a href="{{ url_for('do_next', task=(fs.selected.id if fs.selected else None), budget=r.budget, group=active_group or None) }}#focus">Reload to see it</a>.</p>
 </section>
+<script>
+/* Reads reports while the page is visible, at most once a minute (the server
+   enforces the same floor). It only reads: news shows a reload link, so
+   nothing you're typing is lost. */
+(function () {
+    var form = document.getElementById('focus-refresh-form');
+    if (!form || !window.fetch) return;
+    var busy = false;
+    function poll() {
+        if (busy || document.visibilityState !== 'visible') return;
+        busy = true;
+        var body = new FormData(form);
+        body.set('js', '1');
+        body.delete('force');
+        fetch(form.action, {method: 'POST', body: body, credentials: 'same-origin'})
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (d) {
+                if (d && d.changed && d.changed.length) document.getElementById('focus-news').hidden = false;
+            })
+            .catch(function () {})
+            .then(function () { busy = false; });
+    }
+    setTimeout(poll, 3000);
+    setInterval(poll, 65000);
+    document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') poll(); });
+}());
+</script>

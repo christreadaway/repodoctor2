@@ -59,6 +59,7 @@ import nextup
 import md_render
 import program
 import pilot
+import report
 
 def _load_or_create_secret_key() -> str:
     """Stable Flask secret key. A random per-process key would invalidate
@@ -2558,11 +2559,13 @@ def _focus_state(store: dict, login: str, budget: int | None = None, proposed: d
             groups["verify"].append(t)
         else:
             groups["backlog"].append(t)
+    agent = {t["id"]: report.agent_status(t, evidence.get(t["id"]), now) for t in tasks if t["state"] == "with_agent"}
     active_id = store.get("active", {}).get(login, "")
     active = store["tasks"].get(active_id) if active_id in store.get("tasks", {}) else None
     if active and active.get("owner_login") != login:
         active = None
-    return {"result": result, "evidence": evidence, "settings": settings, "groups": groups,
+    return {"result": result, "evidence": evidence, "settings": settings, "groups": groups, "agent_status": agent,
+            "last_refresh_at": models.get_continuity_evidence().get("meta", {}).get("last_refresh_at", ""),
             "active": active, "now": now, "tasks_by_id": {t["id"]: t for t in tasks},
             "ideas": continuity.ideas_for(store, login), "undo": continuity.latest_undo(store, login),
             "conflicts": [x for x in store.get("conflicts", [])
@@ -2726,6 +2729,11 @@ def focus_task_action(task_id, action):
             return continuity.hand_off(store, login, task_id, rev, now)
         if action == "take-back":
             return continuity.take_back(store, login, task_id, rev, now)
+        if action == "link":
+            n = int(f.get("number", "0") or 0) if (f.get("number", "") or "").isdigit() else 0
+            if not n:
+                raise continuity.NotAllowed("Pick a PR to link.")
+            return continuity.link_pr(store, login, task_id, rev, now, n)
         if action == "edit":
             fields = {k: f.get(k) for k in ("title", "goal", "next_action", "priority_reason", "action_type",
                                              "branch", "plan_url") if k in f}
@@ -2742,7 +2750,7 @@ def focus_task_action(task_id, action):
         raise continuity.NotAllowed("Unknown action.")
 
     if action not in ("select", "decide", "checkpoint", "defer", "ack", "verify", "cancel", "park", "restore",
-                      "handoff", "take-back", "edit"):
+                      "handoff", "take-back", "edit", "link"):
         abort(404)
     ok = _focus_mutate(action.replace("-", "_"), task_id, run)
     if ok and action == "park":
@@ -2906,6 +2914,115 @@ def focus_settings():
         changes["budget"] = int(f["budget"])
     _focus_mutate("settings", "", lambda s: continuity.update_settings(s, login, **changes))
     return _focus_back(request.form.get("task", ""))
+
+
+def _merge_refresh(result: dict, now) -> dict:
+    """Store what a refresh read. Evidence goes to the regenerable cache;
+    PR links and delivery records go to continuity.json. Returns counts."""
+    login = _login()
+    stamp = continuity.iso(now)
+    store = models.get_continuity()
+    delivered = store.get("deliveries", {})
+    new_keys = []
+
+    def merge_evidence(data):
+        for tid, ev in result["evidence"].items():
+            prev = data["tasks"].get(tid) if isinstance(data["tasks"].get(tid), dict) else None
+            if not ev.get("complete", True) and prev:
+                prev = dict(prev, complete=False, refresh_failed_at=stamp)
+                data["tasks"][tid] = prev
+                continue
+            rep = ev.get("report")
+            if rep:
+                prev_rep = (prev or {}).get("report") or {}
+                rep["first_seen_at"] = prev_rep.get("first_seen_at") if prev_rep.get("hash") == rep["hash"] \
+                    and prev_rep.get("first_seen_at") else stamp
+                key = report.delivery_key(tid, ev)
+                if key and key not in delivered:
+                    new_keys.append(key)
+            if result["prompts"].get(tid):
+                ev["link_prompts"] = result["prompts"][tid][:5]
+            data["tasks"][tid] = ev
+        for tid, prompts in result["prompts"].items():
+            if tid not in result["evidence"]:
+                cur = data["tasks"].get(tid) if isinstance(data["tasks"].get(tid), dict) else {}
+                data["tasks"][tid] = dict(cur, link_prompts=prompts[:5])
+        data["meta"]["last_refresh_at"] = stamp
+        data["meta"]["rate_limited"] = result["rate_limited"]
+    models.update_continuity_evidence(merge_evidence)
+
+    if result["links"] or new_keys:
+        def apply(s):
+            for tid, numbers in result["links"].items():
+                t = s["tasks"].get(tid)
+                if not t or t.get("owner_login") != login:
+                    continue
+                have = {p["number"] for p in t["linked_prs"]}
+                for n in numbers:
+                    if n not in have:
+                        t["linked_prs"].append({"repo_key": t["repo_key"], "number": n})
+            for key in new_keys:
+                s.setdefault("deliveries", {})[key] = {"at": stamp}
+            if len(s["deliveries"]) > 1000:
+                for k in sorted(s["deliveries"], key=lambda k: s["deliveries"][k].get("at", ""))[:200]:
+                    s["deliveries"].pop(k, None)
+        models.update_continuity(apply)
+    for key in new_keys:
+        models.log_pilot_event("unacked_report", task=key.split("|", 1)[0])
+    for x in result["ignored"]:
+        models.log_continuity_event("report_ignored", **x)
+    return {"new_reports": len(new_keys), "linked": sum(len(v) for v in result["links"].values()),
+            "prompts": sum(len(v) for v in result["prompts"].values())}
+
+
+@app.route("/focus/refresh", methods=["POST"])
+@_require_auth
+def focus_refresh():
+    """Read linked PRs and agent reports for open tasks. Called by the Next
+    Up poll (at most once a minute) and the REFRESH REPORTS button. Never
+    merges, comments, relaunches or changes anything on GitHub."""
+    wants_json = request.form.get("js") == "1"
+    client = _get_github_client()
+    now = continuity.now_utc()
+
+    def done(payload: dict, flash_msg: str = "", category: str = "success"):
+        if wants_json:
+            return jsonify(payload)
+        if flash_msg:
+            flash(flash_msg, category)
+        return _focus_back(request.form.get("task", ""))
+    if client is None:
+        return done({"ok": False, "reason": "not_connected"},
+                    "GitHub isn't connected in this app session. Log in again to read reports.", "error")
+    meta = models.get_continuity_evidence().get("meta", {})
+    last = continuity.parse_iso(meta.get("last_refresh_at"))
+    if last and (now - last).total_seconds() < report.MIN_INTERVAL_S and request.form.get("force") != "1":
+        return done({"ok": True, "skipped": "recent", "last_refresh_at": meta.get("last_refresh_at")})
+    store = models.get_continuity()
+    mine = continuity.tasks_for(store, _login())
+    before = {tid: continuity.evidence_signature(ev)
+              for tid, ev in models.get_continuity_evidence().get("tasks", {}).items() if isinstance(ev, dict)}
+    t0 = time.monotonic()
+    try:
+        result = report.refresh(client, mine, list(store.get("tasks", {}).values()), now,
+                                request.form.get("task") or store.get("active", {}).get(_login(), ""))
+    except gh.GitHubAuthError:
+        models.log_continuity_event("refresh_failed", reason="auth")
+        return done({"ok": False, "reason": "auth"}, "GitHub rejected the token. Log in again.", "error")
+    counts = _merge_refresh(result, now)
+    after = {tid: continuity.evidence_signature(ev)
+             for tid, ev in models.get_continuity_evidence().get("tasks", {}).items() if isinstance(ev, dict)}
+    changed = sorted(tid for tid in after if after[tid] != before.get(tid))
+    models.log_continuity_event("refresh", read=result["read"], errors=result["errors"],
+                                rate_limited=result["rate_limited"], changed=len(changed),
+                                elapsed_ms=int((time.monotonic() - t0) * 1000), **counts)
+    msg = (f"Read {result['read']} task{'s' if result['read'] != 1 else ''}."
+           + (f" {counts['new_reports']} new report{'s' if counts['new_reports'] != 1 else ''}." if counts["new_reports"] else "")
+           + (" GitHub rate limit reached; the rest wait for the next refresh." if result["rate_limited"] else "")
+           + (f" {result['errors']} couldn't be read." if result["errors"] else ""))
+    return done({"ok": True, "changed": changed, "read": result["read"], "errors": result["errors"],
+                 "rate_limited": result["rate_limited"], **counts},
+                msg, "error" if result["errors"] or result["rate_limited"] else "success")
 
 
 @app.route("/next/debug")
@@ -3257,7 +3374,9 @@ def _snapshot_data(scan: dict, built_by: str = "mac") -> dict:
     owner = session.get("github_user", "")
     views = _hosted_views(client, scan, owner)
     built_at = datetime.datetime.now(datetime.timezone.utc)
+    focus_digest = _focus_digest()
     return {
+        "focus": focus_digest,
         "built_at": built_at.isoformat(),
         "built_label": snap.make_built_label(built_at),
         "built_by": "github" if built_by == "github" else "mac",
@@ -3273,6 +3392,40 @@ def _snapshot_data(scan: dict, built_by: str = "mac") -> dict:
         "view_counts": views["counts"],
         "inflight_gathered_at": (cached or {}).get("gathered_at", ""),
         "activity_fetched_at": (result or {}).get("fetched_at", ""),
+    }
+
+
+def _focus_digest() -> dict | None:
+    """The phone's read-only Focus digest: titles, counts and dates with
+    when each was observed. Never decision, checkpoint or report text, and
+    labeled as a saved snapshot, never as live or synchronized."""
+    try:
+        store = models.get_continuity()
+        if not store.get("tasks"):
+            return None
+        state = _focus_state(store, _login())
+    except Exception:  # noqa: BLE001 - the snapshot must build without it
+        logger.exception("snapshot: focus digest failed")
+        return None
+    r = state["result"]
+    saved = max((t.get("updated_at") or "" for t in store["tasks"].values()), default="")
+
+    def row(t):
+        return {"ref": t["ref"], "title": t["title"], "repo": (t.get("repo_full_name") or "").split("/")[-1],
+                "type": t["action_type"], "minutes": t["owner_minutes"]}
+    return {
+        "saved_at": saved, "as_of": r["as_of"], "complete": r["complete"],
+        "project_count": r["project_count"], "limit": r["limit"], "action_count": r["action_count"],
+        "known_minutes": r["known_minutes"], "unknown_estimates": r["unknown_estimates"],
+        "picks": [dict(row(p["task"]), reason=p["rank_reason"]) for p in focus.select_focus(
+            continuity.tasks_for(store, _login()), state["evidence"], state["settings"], state["now"],
+            budget_minutes=60, evidence_complete=r["complete"], evidence_as_of=r["as_of"],
+            active_id=store.get("active", {}).get(_login(), ""))["picks"]],
+        "dates": [dict(row(d["task"]), date=d["task"]["deadline"]["date"], days=d["days"], at_risk=d["at_risk"])
+                  for d in r["protected_dates"]],
+        "with_agent": [dict(row(t), status=state["agent_status"].get(t["id"], ""),
+                            observed_at=(state["evidence"].get(t["id"]) or {}).get("observed_at", ""))
+                       for t in r["with_agent"]],
     }
 
 

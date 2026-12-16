@@ -88,12 +88,32 @@ def fits(task: dict, budget: int) -> bool:
     return isinstance(m, int) and m <= budget
 
 
+def effective_task(task: dict, ev: dict | None) -> dict:
+    """A handed-off task whose latest agent report asks a decision, and that
+    the owner hasn't answered since, is an owner decision right now. Derived
+    from evidence on every read, so no page view writes anything; answering
+    (a decision recorded after the report) hands it back to the agent."""
+    rep = (ev or {}).get("report") or {}
+    if task.get("state") != "with_agent" or not rep.get("decision_needed"):
+        return task
+    seen = (ev or {}).get("observed_at") or ""
+    last_decided = max((d.get("at") or "" for d in task.get("decisions") or []), default="")
+    if last_decided and last_decided >= (rep.get("first_seen_at") or seen):
+        return task
+    t = dict(task)
+    t.update(state="open", action_type="decision", releases_agent=True, agent_question=rep["decision_needed"],
+             owner_minutes=task.get("owner_minutes") if isinstance(task.get("owner_minutes"), int)
+             else c.DEFAULT_MINUTES["decision"])
+    return t
+
+
 def select_focus(tasks: list[dict], evidence: dict, settings: dict, now: datetime.datetime, *,
                  budget_minutes: int | None = None, evidence_complete: bool = True,
                  evidence_as_of: str = "", proposed_start: dict | None = None,
                  intents: dict | None = None, active_id: str = "") -> dict:
     budget = budget_minutes if budget_minutes in c.BUDGETS else settings.get("budget", 20)
     evidence = evidence or {}
+    tasks = [effective_task(t, evidence.get(t["id"])) for t in tasks]
     owner = [t for t in tasks if is_owner_action(t, now)]
     snoozed = [t for t in owner if c.snooze_active(t, evidence.get(t["id"]), now)]
     snoozed_ids = {t["id"] for t in snoozed}
@@ -293,7 +313,7 @@ def build_evidence(tasks: list[dict], inflight_cache: dict | None, stored: dict 
             merged["changes"] = list(got.get("changes") or []) or ev.get("changes") or []
             ev = merged
         elif got:
-            for k in ("report", "ci"):
+            for k in ("report", "ci", "link_prompts"):
                 if got.get(k):
                     ev[k] = got[k]
         if ev:

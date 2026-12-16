@@ -787,3 +787,18 @@ def task_markdown(task: dict, card: dict) -> str:
         lines.append(f"- Unverified: {u}")
     lines.append(f"- Next action: {card['next_action']}")
     return "\n".join(lines) + "\n"
+
+
+def link_pr(store, login, task_id, rev, now, number: int) -> dict:
+    """The owner confirms a PR belongs to this task (from a "Link this PR?"
+    prompt). One PR links to one outcome."""
+    for other in store.get("tasks", {}).values():
+        if other["id"] != task_id and other.get("repo_key") and any(p["number"] == number for p in other["linked_prs"]):
+            mine = store["tasks"].get(task_id) or {}
+            if other.get("repo_key") == mine.get("repo_key"):
+                raise NotAllowed(f"PR #{number} is already linked to {other['ref']}.")
+
+    def change(t):
+        if not any(p["number"] == number for p in t["linked_prs"]):
+            t["linked_prs"].append({"repo_key": t["repo_key"], "number": number})
+    return edit_task(store, login, task_id, rev, now, change, {"action": "link", "number": number})

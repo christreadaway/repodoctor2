@@ -6839,3 +6839,5 @@ main .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .pilot-num { font-size: 1.35rem; font-weight: 700; color: var(--text-primary); font-variant-numeric: tabular-nums; }
 .pilot-label { font-size: 0.72rem; color: var(--text-secondary); }
 .pilot-card { margin-bottom: var(--space-lg); }
+.focus-report { border-top: 1px solid var(--border); margin: 8px 0; padding-top: 8px; }
+.focus-agent { margin: 0 0 8px; font-size: 0.8rem; }
