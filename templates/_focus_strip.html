@@ -1,0 +1,418 @@
+{# Focus strip on Next Up: what deserves your time, the selected task's
+   return card, and the one place a new start can be questioned. Every
+   button is a POST to /focus/... carrying the task's revision; viewing
+   this page never changes anything. Context: fs (app._focus_view),
+   challenge (or None), repo_choices. #}
+{% from "_macros.html" import open_session %}
+{% set r = fs.result %}
+{% macro hidden(t=None) -%}
+<input type="hidden" name="opened_at" value="{{ fs.opened_at }}">
+<input type="hidden" name="budget" value="{{ fs.result.budget }}">
+{% if active_group %}<input type="hidden" name="group" value="{{ active_group }}">{% endif %}
+{% if t %}<input type="hidden" name="rev" value="{{ t.rev }}">{% endif %}
+{%- endmacro %}
+{% macro minutes(t) -%}
+{% if t.owner_minutes is not none %}{{ t.owner_minutes }} min est.{% else %}time unknown{% endif %}
+{%- endmacro %}
+{% macro task_tag(t) -%}
+<span class="focus-tag">{{ (t.repo_full_name.split('/')[-1] if t.repo_full_name else 'Idea') }} · {{ {'decision': 'Decision', 'review': 'Review', 'verify': 'Verify', 'continue': 'Continue'}[t.action_type] }}</span>
+{%- endmacro %}
+
+<section class="focus" id="focus" aria-labelledby="focus-title">
+
+{% if challenge %}
+<div class="focus-challenge" role="alertdialog" aria-labelledby="challenge-title">
+    <span class="focus-tag focus-amber">Before you add another project</span>
+    <h2 id="challenge-title">{{ challenge.count }} project{{ 's' if challenge.count != 1 }} need you. “{{ challenge.name }}” makes {{ challenge.would_be }}.</h2>
+    <p class="focus-muted">Your limit is {{ challenge.limit }}. You can always start anyway.</p>
+    <div class="focus-choices">
+        {% if challenge.fit %}
+        {% set ft = challenge.fit.task %}
+        <form method="POST" action="{{ url_for('focus_start') }}">
+            {{ hidden() }}
+            <input type="hidden" name="name" value="{{ challenge.name }}">
+            <input type="hidden" name="choice" value="open">
+            <input type="hidden" name="task_id" value="{{ ft.id }}">
+            <button type="submit" class="btn btn-primary focus-choice">1. Save the idea and open {{ ft.title }} ({{ minutes(ft) }})</button>
+            <span class="focus-note">{% if challenge.fit.frees_slot %}Finishing it frees a project slot.{% else %}This project has other open actions, so finishing this one won't free a slot.{% endif %}</span>
+        </form>
+        {% else %}
+        <p class="focus-note">1. Nothing you already have fits {{ r.budget }} minutes. Try a longer window above, or choose below.</p>
+        {% endif %}
+
+        {% if challenge.swaps %}
+        <details class="focus-swap">
+            <summary class="btn btn-outline focus-choice">2. Park a project and start “{{ challenge.name }}”</summary>
+            {% for t in challenge.swaps %}
+            <form method="POST" action="{{ url_for('focus_start') }}" class="focus-form">
+                {{ hidden() }}
+                <input type="hidden" name="name" value="{{ challenge.name }}">
+                <input type="hidden" name="choice" value="swap">
+                <input type="hidden" name="out_id" value="{{ t.id }}">
+                <input type="hidden" name="out_rev" value="{{ t.rev }}">
+                <p><strong>Park {{ t.title }}</strong>. The return instruction that will be saved:</p>
+                <label for="cp-{{ t.id }}">Where to pick it up</label>
+                <textarea id="cp-{{ t.id }}" name="checkpoint" rows="2" maxlength="1000" required>{{ t.checkpoint.text }}</textarea>
+                <label for="rv-{{ t.id }}">Revisit on (optional)</label>
+                <input id="rv-{{ t.id }}" type="date" name="revisit_on">
+                <button type="submit" class="btn btn-outline">Park it and start “{{ challenge.name }}”</button>
+            </form>
+            {% endfor %}
+        </details>
+        {% endif %}
+
+        <form method="POST" action="{{ url_for('focus_start') }}">
+            {{ hidden() }}
+            <input type="hidden" name="name" value="{{ challenge.name }}">
+            <input type="hidden" name="choice" value="save">
+            <button type="submit" class="btn btn-outline focus-choice">{{ 3 if challenge.swaps else 2 }}. Save the idea for later</button>
+        </form>
+        <form method="POST" action="{{ url_for('focus_start') }}">
+            {{ hidden() }}
+            <input type="hidden" name="name" value="{{ challenge.name }}">
+            <input type="hidden" name="choice" value="anyway">
+            <button type="submit" class="btn btn-secondary focus-choice">Start anyway →</button>
+        </form>
+    </div>
+</div>
+{% endif %}
+
+<div class="focus-head">
+    <h2 id="focus-title">What deserves your time?</h2>
+    <div class="focus-budget" role="group" aria-label="Time you have">
+        <span class="focus-muted">I have</span>
+        {% for n in (5, 20, 60) %}
+        <a href="{{ url_for('do_next', budget=n, task=(fs.selected.id if fs.selected else None), group=active_group or None) }}#focus"
+           class="btn btn-sm {{ 'btn-primary' if r.budget == n else 'btn-outline' }}"
+           {% if r.budget == n %}aria-current="true"{% endif %}>{{ n }} min</a>
+        {% endfor %}
+    </div>
+</div>
+
+{% if not r.complete %}
+<p class="focus-warn">{% if r.as_of %}Branch and PR evidence was last read {{ r.as_of|central_time }}. It's old or incomplete, so counts may be off and no new-project advice is shown.{% else %}Branches and PRs haven't been read from GitHub yet. Tasks below are your own notes.{% endif %}</p>
+{% endif %}
+
+{% if fs.undo %}
+<form method="POST" action="{{ url_for('focus_undo') }}" class="focus-undo">
+    {{ hidden() }}
+    <input type="hidden" name="undo_id" value="{{ fs.undo.id }}">
+    <span>{{ fs.undo.label }}.</span>
+    <button type="submit" class="btn btn-sm btn-outline">UNDO</button>
+</form>
+{% endif %}
+
+{% if fs.conflicts %}
+<details class="focus-warn focus-conflicts">
+    <summary>{{ fs.conflicts|length }} change{{ 's' if fs.conflicts|length != 1 }} weren't applied because the task had changed. Review</summary>
+    <ul>
+    {% for x in fs.conflicts %}
+        <li>{{ x.ref }} · {{ x.at|central_time }} · {{ (x.attempted or {}).get('action', 'edit') }}{% if (x.attempted or {}).get('text') %}: “{{ x.attempted.text }}”{% endif %}</li>
+    {% endfor %}
+    </ul>
+</details>
+{% endif %}
+
+<div class="focus-grid">
+<div class="focus-main">
+
+    {% if fs.selected %}
+    {% set t = fs.selected %}
+    {% set card = fs.card %}
+    <article class="focus-card focus-hero" aria-label="Selected task">
+        <div class="focus-row">
+            {{ task_tag(t) }}
+            <span class="focus-muted">{{ t.ref }} · {{ minutes(t) }}{% if t.deadline %} · due {{ t.deadline.date }}{% endif %}{% if t.state != 'open' %} · {{ {'parked': 'parked', 'waiting_other': 'waiting on ' ~ (t.waiting_on or 'someone'), 'with_agent': 'with Claude', 'done': 'done', 'cancelled': 'cancelled'}.get(t.state, t.state) }}{% endif %}</span>
+        </div>
+        <h3>{{ t.title }}</h3>
+        <dl class="focus-return">
+            <dt>Why now</dt><dd>{{ card.why_now }}</dd>
+            <dt>What we decided</dt>
+            <dd>{% if card.decided %}<ul>{% for d in card.decided %}<li>{{ d.text }} <span class="focus-muted">({{ d.at|central_time }})</span></li>{% endfor %}</ul>{% if card.decided_more %}<span class="focus-muted">{{ card.decided_more }} earlier decision{{ 's' if card.decided_more != 1 }} still current.</span>{% endif %}{% else %}No decision recorded yet.{% endif %}</dd>
+            <dt>What changed since you last acted</dt>
+            <dd><ul>{% for c in card.changed %}<li>{{ c }}</li>{% endfor %}</ul></dd>
+            {% if card.unverified %}<dt>What remains unverified</dt><dd><ul>{% for u in card.unverified %}<li>{{ u }}</li>{% endfor %}</ul></dd>{% endif %}
+            <dt>Next action</dt><dd class="focus-next">{{ card.next_action }}</dd>
+        </dl>
+        {% if card.checkpoint.text %}<p class="focus-muted">Saved checkpoint{% if card.checkpoint.at %} {{ card.checkpoint.at|central_time }}{% endif %}{% if card.checkpoint.machine %} on {{ card.checkpoint.machine }}{% endif %}: {{ card.checkpoint.text }}</p>{% endif %}
+
+        <div class="focus-actions">
+            {% if t.session_urls %}{{ open_session(t.session_urls[0]) }}{% endif %}
+            <button type="button" class="btn btn-sm btn-outline js-copy-prompt" data-prompt="{{ fs.handoff }}" title="Copy the assignment for Claude Code on the web">COPY HANDOFF</button>
+            {% if card.has_news %}
+            <form method="POST" action="{{ url_for('focus_task_action', task_id=t.id, action='ack') }}" class="inline-form">
+                {{ hidden(t) }}<input type="hidden" name="signature" value="{{ card.signature }}">
+                <button type="submit" class="btn btn-sm btn-outline">MARK SEEN</button>
+            </form>
+            {% endif %}
+            {% if t.state == 'open' %}
+            <form method="POST" action="{{ url_for('focus_task_action', task_id=t.id, action='handoff') }}" class="inline-form">
+                {{ hidden(t) }}<button type="submit" class="btn btn-sm btn-outline" title="Say you sent it to Claude. It reads 'start unconfirmed' until a PR or report shows up.">SENT TO CLAUDE</button>
+            </form>
+            {% elif t.state in ('parked', 'waiting_other', 'with_agent') %}
+            <form method="POST" action="{{ url_for('focus_task_action', task_id=t.id, action='restore') }}" class="inline-form">
+                {{ hidden(t) }}<button type="submit" class="btn btn-sm btn-outline">{{ 'TAKE IT BACK' if t.state == 'with_agent' else 'RESTORE' }}</button>
+            </form>
+            {% endif %}
+        </div>
+
+        <details class="focus-panel" {% if t.action_type == 'decision' %}open{% endif %}>
+            <summary>{{ 'Answer the question' if t.action_type == 'decision' else 'Record a decision' }}</summary>
+            <form method="POST" action="{{ url_for('focus_task_action', task_id=t.id, action='decide') }}" class="focus-form">
+                {{ hidden(t) }}
+                <label for="dec-{{ t.id }}">Decision</label>
+                <textarea id="dec-{{ t.id }}" name="text" rows="2" maxlength="1000" required></textarea>
+                {% if card.decided %}
+                <label for="sup-{{ t.id }}">Replaces an earlier decision? (optional)</label>
+                <select id="sup-{{ t.id }}" name="supersedes"><option value="">No, it adds to them</option>{% for d in card.decided %}<option value="{{ d.id }}">{{ d.text[:60] }}</option>{% endfor %}</select>
+                {% endif %}
+                <button type="submit" class="btn btn-primary btn-sm">SAVE DECISION</button>
+            </form>
+        </details>
+
+        <details class="focus-panel">
+            <summary>Save where you stopped</summary>
+            <form method="POST" action="{{ url_for('focus_task_action', task_id=t.id, action='checkpoint') }}" class="focus-form">
+                {{ hidden(t) }}
+                <label for="ck-{{ t.id }}">One sentence for future you</label>
+                <textarea id="ck-{{ t.id }}" name="text" rows="2" maxlength="1000" required>{{ t.checkpoint.text }}</textarea>
+                <p class="focus-note">A checkpoint is a note, not a backup. Uncommitted files stay only on this machine.</p>
+                <button type="submit" class="btn btn-sm btn-outline">SAVE CHECKPOINT</button>
+            </form>
+        </details>
+
+        {% if t.acceptance or t.action_type in ('verify', 'review') %}
+        <details class="focus-panel" {% if t.action_type == 'verify' %}open{% endif %}>
+            <summary>Verify</summary>
+            <form method="POST" action="{{ url_for('focus_task_action', task_id=t.id, action='verify') }}" class="focus-form">
+                {{ hidden(t) }}
+                {% for a in t.acceptance %}
+                <label class="focus-check"><input type="checkbox" name="checked" value="{{ loop.index0 }}" {% if loop.index0 in t.verified %}checked{% endif %}> {{ a }}</label>
+                {% else %}
+                <p class="focus-note">No acceptance criteria yet. Add them under Edit, or say where you checked it.</p>
+                {% endfor %}
+                <label for="env-{{ t.id }}">Where you checked it (environment)</label>
+                <input id="env-{{ t.id }}" name="environment" maxlength="200" placeholder="e.g. live site, phone">
+                <label for="ver-{{ t.id }}">Version or commit (optional)</label>
+                <input id="ver-{{ t.id }}" name="version" maxlength="80">
+                <div class="focus-actions">
+                    <button type="submit" class="btn btn-sm btn-outline">SAVE PROGRESS</button>
+                    <button type="submit" name="close" value="1" class="btn btn-sm btn-primary">VERIFIED, CLOSE IT</button>
+                </div>
+            </form>
+        </details>
+        {% endif %}
+
+        <details class="focus-panel">
+            <summary>Defer or wait on someone</summary>
+            <form method="POST" action="{{ url_for('focus_task_action', task_id=t.id, action='defer') }}" class="focus-form">
+                {{ hidden(t) }}
+                <label for="until-{{ t.id }}">Until</label>
+                <input id="until-{{ t.id }}" type="date" name="until" required>
+                <label for="who-{{ t.id }}">Waiting on (leave empty to just snooze)</label>
+                <input id="who-{{ t.id }}" name="waiting_on" maxlength="120" placeholder="[Staff Name]">
+                <p class="focus-note">A snooze also ends early if this task's own PR or report changes.</p>
+                <button type="submit" class="btn btn-sm btn-outline">DEFER</button>
+            </form>
+        </details>
+
+        {% if t.state == 'open' %}
+        <details class="focus-panel">
+            <summary>Park this task</summary>
+            <form method="POST" action="{{ url_for('focus_task_action', task_id=t.id, action='park') }}" class="focus-form">
+                {{ hidden(t) }}
+                <label for="pk-{{ t.id }}">Where to pick it up</label>
+                <textarea id="pk-{{ t.id }}" name="checkpoint" rows="2" maxlength="1000" required>{{ t.checkpoint.text }}</textarea>
+                <label for="pr-{{ t.id }}">Revisit on (optional)</label>
+                <input id="pr-{{ t.id }}" type="date" name="revisit_on">
+                <button type="submit" class="btn btn-sm btn-outline">PARK</button>
+            </form>
+        </details>
+        {% endif %}
+
+        <details class="focus-panel">
+            <summary>Edit task</summary>
+            <form method="POST" action="{{ url_for('focus_task_action', task_id=t.id, action='edit') }}" class="focus-form">
+                {{ hidden(t) }}
+                <label for="ti-{{ t.id }}">Title</label>
+                <input id="ti-{{ t.id }}" name="title" maxlength="160" value="{{ t.title }}" required>
+                <label for="ty-{{ t.id }}">Type</label>
+                <select id="ty-{{ t.id }}" name="action_type">{% for k, label in (('decision', 'Decision'), ('review', 'Review'), ('verify', 'Verify'), ('continue', 'Continue')) %}<option value="{{ k }}" {% if t.action_type == k %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+                <label for="na-{{ t.id }}">Next action</label>
+                <textarea id="na-{{ t.id }}" name="next_action" rows="2" maxlength="1000">{{ t.next_action }}</textarea>
+                <label for="mi-{{ t.id }}">Your minutes (estimate; empty = unknown)</label>
+                <input id="mi-{{ t.id }}" name="owner_minutes" inputmode="numeric" pattern="[0-9]*" value="{{ t.owner_minutes if t.owner_minutes is not none else '' }}">
+                <label for="ac-{{ t.id }}">Acceptance criteria (one per line)</label>
+                <textarea id="ac-{{ t.id }}" name="acceptance" rows="3" maxlength="3600">{{ t.acceptance|join('\n') }}</textarea>
+                <label for="dl-{{ t.id }}">Deadline (optional)</label>
+                <input id="dl-{{ t.id }}" type="date" name="deadline" value="{{ t.deadline.date if t.deadline else '' }}">
+                <label for="ld-{{ t.id }}">Days of lead time before it</label>
+                <input id="ld-{{ t.id }}" name="lead_days" inputmode="numeric" pattern="[0-9]*" value="{{ t.deadline.lead_days if t.deadline else 0 }}">
+                <label for="br-{{ t.id }}">Branch (links GitHub evidence)</label>
+                <input id="br-{{ t.id }}" name="branch" maxlength="200" value="{{ t.branch }}">
+                <label for="pl-{{ t.id }}">Plan link</label>
+                <input id="pl-{{ t.id }}" name="plan_url" maxlength="500" value="{{ t.plan.url }}">
+                <label class="focus-check"><input type="checkbox" name="pinned" value="1" {% if t.pinned %}checked{% endif %}> Pinned</label>
+                <label class="focus-check"><input type="checkbox" name="others_waiting" value="1" {% if t.others_waiting %}checked{% endif %}> Someone else is waiting on my answer</label>
+                <button type="submit" class="btn btn-sm btn-outline">SAVE</button>
+            </form>
+            <form method="POST" action="{{ url_for('focus_task_action', task_id=t.id, action='cancel') }}" class="focus-form">
+                {{ hidden(t) }}
+                <label for="cx-{{ t.id }}">Cancel this task: why?</label>
+                <input id="cx-{{ t.id }}" name="reason" maxlength="300" required>
+                <button type="submit" class="btn btn-sm btn-danger">CANCEL TASK</button>
+            </form>
+        </details>
+    </article>
+    {% endif %}
+
+    {% for p in r.picks if not fs.selected or p.task.id != fs.selected.id %}
+    {% set t = p.task %}
+    <article class="focus-card {% if not fs.selected and loop.first %}focus-hero{% endif %}">
+        <div class="focus-row">{{ task_tag(t) }}<span class="focus-muted">{{ minutes(t) }}{% if t.deadline %} · due {{ t.deadline.date }}{% endif %}</span></div>
+        <h3>{{ t.title }}</h3>
+        <p class="focus-reason">{{ p.rank_reason }}. {{ t.priority_reason }}</p>
+        {% if t.next_action %}<p class="focus-next">{{ t.next_action }}</p>{% endif %}
+        <form method="POST" action="{{ url_for('focus_task_action', task_id=t.id, action='select') }}" class="inline-form">
+            {{ hidden() }}
+            <button type="submit" class="btn btn-sm {{ 'btn-primary' if not fs.selected and loop.first else 'btn-outline' }}">{{ 'ANSWER' if t.action_type == 'decision' else 'WORK ON THIS' }} →</button>
+        </form>
+    </article>
+    {% else %}
+    {% if not fs.selected %}
+    <article class="focus-card focus-empty">
+        {% if r.too_long_for_budget %}
+        <h3>Nothing fits {{ r.budget }} minutes.</h3>
+        <p>{{ r.too_long_for_budget }} task{{ 's' if r.too_long_for_budget != 1 }} need more time or have no estimate. Choose a longer window, or set an estimate under Edit.</p>
+        {% elif r.owner_actions %}
+        <h3>Everything open is snoozed.</h3>
+        {% else %}
+        <h3>No tasks yet.</h3>
+        <p>Pick something from the list below with <strong>WORK ON THIS</strong>, or start a new project on the right.</p>
+        {% endif %}
+    </article>
+    {% endif %}
+    {% endfor %}
+
+    {% if fs.result.owner_actions %}
+    <details class="focus-all">
+        <summary>All open tasks ({{ r.action_count }})</summary>
+        {% for label, key in (('Needs me', 'needs'), ('Verify', 'verify'), ('Backlog', 'backlog')) if fs.groups[key] %}
+        <h4>{{ label }}</h4>
+        <ul>
+        {% for t in fs.groups[key] %}
+            <li><a href="{{ url_for('do_next', task=t.id, budget=r.budget, group=active_group or None) }}#focus">{{ t.title }}</a> <span class="focus-muted">{{ t.ref }} · {{ minutes(t) }}</span></li>
+        {% endfor %}
+        </ul>
+        {% endfor %}
+        {% if r.snoozed %}<h4>Snoozed</h4><ul>{% for t in r.snoozed %}<li><a href="{{ url_for('do_next', task=t.id) }}#focus">{{ t.title }}</a> <span class="focus-muted">until {{ t.snooze_until|central_time }}</span></li>{% endfor %}</ul>{% endif %}
+    </details>
+    {% endif %}
+
+    {% if r.with_agent %}
+    <details class="focus-all">
+        <summary>Working with Claude ({{ r.with_agent|length }})</summary>
+        <ul>
+        {% for t in r.with_agent %}
+            {% set ev = fs.evidence.get(t.id) %}
+            <li><a href="{{ url_for('do_next', task=t.id) }}#focus">{{ t.title }}</a>
+                <span class="focus-muted">{% if ev and ev.report %}Report {{ ev.report.observed_at|central_time }}{% if ev.report.status %}: {{ ev.report.status }}{% endif %}{% elif ev and ev.pr %}{{ ev.changes|first }}{% elif t.handed_off_at %}Sent {{ t.handed_off_at|central_time }} · start unconfirmed{% endif %}{% if ev and ev.no_recent_update %} · No recent update{% endif %}</span></li>
+        {% endfor %}
+        </ul>
+    </details>
+    {% endif %}
+</div>
+
+<aside class="focus-side" aria-label="Workload and settings">
+    <div class="focus-row"><span class="focus-tag">Your workload</span><strong>{{ r.project_count }} / {{ r.limit }} projects</strong></div>
+    <div class="focus-meter" role="meter" aria-valuemin="0" aria-valuemax="{{ r.limit }}" aria-valuenow="{{ r.project_count }}" aria-label="Projects that need you"><div style="width: {{ [100, (100 * r.project_count / r.limit)|round|int]|min }}%" class="{{ 'is-over' if r.over_limit }}"></div></div>
+    <p class="focus-note">{{ r.action_count }} action{{ 's' if r.action_count != 1 }} · {{ r.known_minutes }} min estimated{% if r.unknown_estimates %} · {{ r.unknown_estimates }} without an estimate{% endif %}. Work with Claude isn't counted.</p>
+
+    <form method="POST" action="{{ url_for('focus_start') }}" class="focus-form">
+        {{ hidden() }}
+        <label for="new-project">New project or idea</label>
+        <input id="new-project" name="name" list="focus-repos" maxlength="120" required placeholder="owner/repo or an idea name">
+        <datalist id="focus-repos">{% for n in repo_choices %}<option value="{{ n }}">{% endfor %}</datalist>
+        <label class="focus-check"><input type="checkbox" name="urgent" value="1"> Urgent (never questioned)</label>
+        <div class="focus-actions">
+            <button type="submit" class="btn btn-sm btn-primary">+ NEW PROJECT</button>
+        </div>
+    </form>
+    <form method="POST" action="{{ url_for('focus_idea') }}" class="focus-form focus-inline-idea">
+        {{ hidden() }}
+        <label for="idea-only">Just capture an idea</label>
+        <input id="idea-only" name="name" maxlength="120" required>
+        <button type="submit" class="btn btn-sm btn-outline">SAVE IDEA</button>
+    </form>
+
+    {% if r.protected_dates %}
+    <h4 class="focus-amber">Dates to protect</h4>
+    <ul class="focus-dates">
+    {% for p in r.protected_dates %}
+        <li><a href="{{ url_for('do_next', task=p.task.id) }}#focus">{{ p.task.deadline.date }} · {{ p.task.title }}</a>
+            <span class="focus-muted">{% if p.overdue %}overdue{% elif p.days == 0 %}today{% else %}in {{ p.days }} day{{ 's' if p.days != 1 }}{% endif %}{% if p.parked %} (parked){% endif %}</span></li>
+    {% endfor %}
+    </ul>
+    {% endif %}
+
+    <details class="focus-all">
+        <summary>New task with a plan</summary>
+        <form method="POST" action="{{ url_for('focus_task_create') }}" class="focus-form">
+            {{ hidden() }}
+            <label for="nt-title">Outcome you'll verify</label>
+            <input id="nt-title" name="title" maxlength="160" required>
+            <label for="nt-repo">Repository (owner/name, optional)</label>
+            <input id="nt-repo" name="full_name" list="focus-repos" maxlength="200">
+            <label for="nt-plan">Plan link (optional)</label>
+            <input id="nt-plan" name="plan_url" maxlength="500">
+            <label for="nt-type">Type</label>
+            <select id="nt-type" name="action_type"><option value="continue">Continue</option><option value="decide">Decision</option><option value="review">Review</option><option value="verify">Verify</option></select>
+            <label for="nt-next">Next action</label>
+            <input id="nt-next" name="next_action" maxlength="1000">
+            <label for="nt-acc">Acceptance criteria (one per line)</label>
+            <textarea id="nt-acc" name="acceptance" rows="3"></textarea>
+            <label for="nt-dl">Deadline (optional)</label>
+            <input id="nt-dl" type="date" name="deadline">
+            <button type="submit" class="btn btn-sm btn-outline">ADD TASK</button>
+        </form>
+    </details>
+
+    <details class="focus-all">
+        <summary>Saved ideas ({{ fs.ideas|length }})</summary>
+        <ul>
+        {% for i in fs.ideas %}
+            <li><form method="POST" action="{{ url_for('focus_start') }}" class="inline-form">{{ hidden() }}<input type="hidden" name="name" value="{{ i.name }}"><button type="submit" class="btn-link">{{ i.name }}</button></form>
+                <form method="POST" action="{{ url_for('focus_idea') }}" class="inline-form">{{ hidden() }}<input type="hidden" name="name" value="{{ i.name }}"><input type="hidden" name="drop" value="1"><button type="submit" class="btn-link focus-muted" aria-label="Remove idea {{ i.name }}">remove</button></form></li>
+        {% else %}<li class="focus-muted">None yet.</li>{% endfor %}
+        </ul>
+    </details>
+
+    <details class="focus-all">
+        <summary>Parked ({{ r.parked|length }}) · Waiting on others ({{ r.waiting_other|length }})</summary>
+        <ul>
+        {% for t in r.parked %}<li><a href="{{ url_for('do_next', task=t.id) }}#focus">{{ t.title }}</a> <span class="focus-muted">parked{% if t.revisit_on %}, revisit {{ t.revisit_on }}{% endif %}</span></li>{% endfor %}
+        {% for t in r.waiting_other %}<li><a href="{{ url_for('do_next', task=t.id) }}#focus">{{ t.title }}</a> <span class="focus-muted">waiting on {{ t.waiting_on or 'someone' }}, follow up {{ t.waiting_until }}</span></li>{% endfor %}
+        </ul>
+    </details>
+
+    <details class="focus-all">
+        <summary>Challenge settings</summary>
+        <form method="POST" action="{{ url_for('focus_settings') }}" class="focus-form">
+            {{ hidden() }}
+            <p class="focus-note">Before you start a new project that takes you past your limit, Next Up offers alternatives. You can always continue.</p>
+            <label for="fs-limit">Project limit</label>
+            <select id="fs-limit" name="limit">{% for n in range(1, 7) %}<option value="{{ n }}" {% if n == fs.settings.limit %}selected{% endif %}>{{ n }} project{{ 's' if n != 1 }}</option>{% endfor %}</select>
+            <label for="fs-advice">Advice</label>
+            <select id="fs-advice" name="advice"><option value="1" {% if fs.settings.advice %}selected{% endif %}>On</option><option value="0" {% if not fs.settings.advice %}selected{% endif %}>Off</option></select>
+            <label for="fs-snooze">Pause advice for</label>
+            <select id="fs-snooze" name="snooze_days"><option value="">Keep as is</option><option value="0">Don't pause</option><option value="1">1 day</option><option value="7">1 week</option></select>
+            <label for="fs-landing">Open RepoDoctor on</label>
+            <select id="fs-landing" name="landing"><option value="repos" {% if fs.settings.landing == 'repos' %}selected{% endif %}>My Repos</option><option value="next" {% if fs.settings.landing == 'next' %}selected{% endif %}>Next Up</option></select>
+            <input type="hidden" name="budget" value="{{ r.budget }}">
+            <button type="submit" class="btn btn-sm btn-outline">SAVE SETTINGS</button>
+        </form>
+        <p class="focus-note"><a href="{{ url_for('focus_debug') }}">Focus debug log</a> · <a href="{{ url_for('focus_pilot') }}">Pilot week</a></p>
+    </details>
+</aside>
+</div>
+</section>

@@ -1202,3 +1202,84 @@ def log_snapshot_event(event: str, **fields):
 
 def tail_snapshot_log(n: int = 100) -> list[dict]:
     return _tail_log(SNAPSHOT_LOG_PATH, n)
+
+
+# --- Continuity: tasks, decisions, checkpoints (Focus on Next Up) ------------
+# User-authored, so it lives in USER_DATA_DIR (~/.repodoctor) and survives a
+# re-clone. It is NOT a backup of working files: a checkpoint is a note about
+# where you left off, not a copy of uncommitted code. Observed evidence (PR
+# state, CI, agent reports) is regenerable and kept apart in DATA_DIR.
+CONTINUITY_PATH = os.path.join(USER_DATA_DIR, "continuity.json")
+CONTINUITY_EVIDENCE_PATH = os.path.join(DATA_DIR, "continuity_evidence.json")
+CONTINUITY_LOG_PATH = os.path.join(DATA_DIR, "logs", "continuity.log")
+PILOT_LOG_PATH = os.path.join(DATA_DIR, "logs", "pilot.log")
+
+
+def get_continuity() -> dict:
+    import continuity
+    return continuity.normalize_store(_load_json(CONTINUITY_PATH))
+
+
+def update_continuity(mutate):
+    """Load -> mutate(store) -> save, under the store lock, as one atomic
+    write. Whatever mutate returns is returned. If mutate raises, nothing is
+    saved, EXCEPT a recorded conflict (continuity.Conflict), which is saved
+    so the attempted change can be reconciled later."""
+    import continuity
+    with _STORE_LOCK:
+        store = get_continuity()
+        try:
+            result = mutate(store)
+        except continuity.Conflict:
+            # Keep ONLY the conflict record: anything mutate changed before
+            # the conflict surfaced is dropped, so nothing is half-applied.
+            fresh = get_continuity()
+            fresh["conflicts"] = store.get("conflicts", fresh["conflicts"])
+            _save_json(CONTINUITY_PATH, fresh)
+            raise
+        _save_json(CONTINUITY_PATH, store)
+        return result
+
+
+def get_continuity_evidence() -> dict:
+    data = _load_json(CONTINUITY_EVIDENCE_PATH)
+    if not isinstance(data, dict):
+        return {"tasks": {}, "meta": {}}
+    data.setdefault("tasks", {})
+    data.setdefault("meta", {})
+    if not isinstance(data["tasks"], dict):
+        data["tasks"] = {}
+    if not isinstance(data["meta"], dict):
+        data["meta"] = {}
+    return data
+
+
+def save_continuity_evidence(data: dict):
+    _save_json(CONTINUITY_EVIDENCE_PATH, data)
+
+
+def update_continuity_evidence(mutate):
+    with _STORE_LOCK:
+        data = get_continuity_evidence()
+        result = mutate(data)
+        save_continuity_evidence(data)
+        return result
+
+
+def log_continuity_event(event: str, **fields):
+    """IDs, refs, states, counts and reasons only. Never decision text,
+    checkpoint text, tokens or passphrases."""
+    _append_log_event(CONTINUITY_LOG_PATH, event, fields)
+
+
+def tail_continuity_log(n: int = 200) -> list[dict]:
+    return _tail_log(CONTINUITY_LOG_PATH, n)
+
+
+def log_pilot_event(event: str, **fields):
+    """Timing and outcome codes only, for the one-week Focus pilot."""
+    _append_log_event(PILOT_LOG_PATH, event, fields)
+
+
+def tail_pilot_log(n: int = 2000) -> list[dict]:
+    return _tail_log(PILOT_LOG_PATH, n)

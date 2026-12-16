@@ -31,7 +31,7 @@ except Exception as _tz_err:
 
 from flask import (
     Flask, render_template, request, redirect, url_for,
-    session, flash, jsonify, Response,
+    session, flash, jsonify, Response, abort,
 )
 
 import security
@@ -43,6 +43,8 @@ import spec_cleaner
 import project_mapper
 import firestore_detector
 import resolver
+import continuity
+import focus
 import tracker_data
 import tracker_generator
 import briefing
@@ -56,6 +58,7 @@ import activity
 import nextup
 import md_render
 import program
+import pilot
 
 def _load_or_create_secret_key() -> str:
     """Stable Flask secret key. A random per-process key would invalidate
@@ -178,6 +181,11 @@ def _safe_session_url_filter(value):
     """Templates re-check any session URL with the same strict rule as the
     parser, so a corrupted cache value can never become a link."""
     return sessions.safe_session_url(value)
+
+
+@app.template_filter("pilot_seconds")
+def _pilot_seconds(ms):
+    return pilot.format_seconds(ms)
 
 
 @app.template_filter("central_time")
@@ -482,7 +490,7 @@ def login():
             session["authenticated"] = True
             _check_anthropic_key_at_login(creds)
             _unlock_snapshot(password)
-            return redirect(_safe_next() or url_for("dashboard"))
+            return redirect(_safe_next() or _landing_url())
         else:
             github_pat = request.form.get("github_pat", "").strip()
             anthropic_key = request.form.get("anthropic_key", "").strip()
@@ -669,6 +677,11 @@ def _health_report(repos: list, groups: dict, log_as: str | None = None,
 @_require_auth
 def dashboard():
     global _scan_results
+    # "Land on Next Up": only a fresh open of the app (bookmark, typed URL,
+    # start script) is sent on. Clicking My Repos inside the app has a
+    # same-origin Referer and always shows My Repos.
+    if not request.referrer and not request.args and _landing_url() != url_for("dashboard"):
+        return redirect(_landing_url())
     prefs = models.get_preferences()
     groups = models.get_groups()
     active_group = _resolve_active_group(groups)
@@ -2382,6 +2395,31 @@ def yesterday_summarize_one(token):
 # they open instantly; freshness is the In Flight cache age (REFRESH re-reads
 # and comes back here). Every view and export logs to data/logs/nextup.log.
 
+def _selected_task_markdown(task_id: str) -> str:
+    """The selected task's return card, so an export or COPY carries the
+    task the owner chose, not just the inventory."""
+    if not task_id:
+        return ""
+    fs = _focus_view(models.get_continuity(), _login(), task_id)
+    if not fs["selected"] or fs["selected"]["id"] != task_id:
+        return ""
+    return continuity.task_markdown(fs["selected"], fs["card"]) + "\n"
+
+
+def _focus_tasks_index(store: dict) -> dict:
+    """Open tasks keyed by (repo_key, branch or action id), so Do next rows
+    can say "In Focus" instead of offering a duplicate."""
+    out = {}
+    for t in continuity.tasks_for(store, _login()):
+        if t["state"] in ("done", "cancelled"):
+            continue
+        if t.get("branch"):
+            out[f"{t['repo_key']}|b|{t['branch']}"] = t["id"]
+        if t["source"].get("action_id"):
+            out[f"{t['repo_key']}|a|{t['source']['action_id']}"] = t["id"]
+    return out
+
+
 def _do_next_data(scan: dict | None, active_group: str, groups: dict):
     all_repos = list(scan.get("repos", []) if scan else [])
     scoped = _filter_by_group(all_repos, active_group, groups)
@@ -2398,12 +2436,25 @@ def _inflight_age(cached: dict | None):
 
 @app.route("/next")
 @_require_auth
-def do_next():
+def do_next(challenge: dict | None = None):
     scan = _scan_results
     groups = models.get_groups()
-    active_group = _resolve_active_group(groups)
+    active_group = _resolve_active_group(groups, persist=challenge is None)
+    store = models.get_continuity()
+    fs = _focus_view(store, _login(), request.values.get("task", ""),
+                     _budget_arg(continuity.settings_for(store, _login())["budget"]))
+    repo_choices = sorted(r.get("full_name", "") for r in (scan or {}).get("repos", []) if r.get("full_name"))
     ctx = dict(groups=groups, active_group=active_group, scan_results=scan,
-               is_monday=activity._local_now().weekday() == 0)
+               is_monday=activity._local_now().weekday() == 0, fs=fs, challenge=challenge,
+               repo_choices=repo_choices, focus_tasks_for=_focus_tasks_index(store))
+    models.log_pilot_event("open_next", picks=len(fs["result"]["picks"]),
+                           projects=fs["result"]["project_count"], complete=fs["result"]["complete"],
+                           challenge=bool(challenge))
+    if fs["selected"] and fs["selected"]["state"] not in ("done", "cancelled") and not fs["selected"]["next_action"]:
+        models.log_pilot_event("no_next_step", task=fs["selected"]["id"])
+    models.log_continuity_event("view", picks=[p["task"]["ref"] for p in fs["result"]["picks"]],
+                                projects=fs["result"]["project_count"], limit=fs["result"]["limit"],
+                                complete=fs["result"]["complete"], selected=(fs["selected"] or {}).get("ref", ""))
     if not scan:
         return render_template("next.html", all_repos_count=0, **ctx)
     t0 = time.monotonic()
@@ -2411,8 +2462,8 @@ def do_next():
     gathered_at = (cached or {}).get("gathered_at", "")
     scoped_names = {f"{r.get('owner')}/{r['name']}" for r in scoped}
     failed_scoped = [f for f in (cached or {}).get("failed_repos") or [] if f in scoped_names]
-    markdown = nextup.compose_do_next_markdown(result, session.get("github_user", ""),
-                                               gathered_at, active_group)
+    markdown = (continuity.task_markdown(fs["selected"], fs["card"]) + "\n" if fs["selected"] else "") + \
+        nextup.compose_do_next_markdown(result, session.get("github_user", ""), gathered_at, active_group)
     models.log_nextup_event(
         "view_do_next", group=active_group, total=result["total"], tiers=result["counts"],
         inflight_cached=bool(cached), inflight_age_days=_inflight_age(cached),
@@ -2434,11 +2485,483 @@ def do_next_export():
     cached, _items, _scoped, _all, result = _do_next_data(scan, active_group, groups)
     models.log_nextup_event("export_do_next", group=active_group, total=result["total"])
     return Response(
+        _selected_task_markdown(request.args.get("task", "")) +
         nextup.compose_do_next_markdown(result, session.get("github_user", ""),
                                         (cached or {}).get("gathered_at", ""), active_group),
         mimetype="text/markdown; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="do-next.md"'},
     )
+
+
+# --- START Focus + continuity (Next Up strip, challenge, task actions) ---
+#
+# Tasks, decisions and checkpoints live in ~/.repodoctor/continuity.json
+# (models.update_continuity: one locked, atomic write per change). Every
+# change is an explicit POST carrying the task's revision; a GET never
+# writes it. Evidence comes from the In Flight cache plus what a Focus
+# refresh read from linked PRs. Every change, refusal and selector run logs
+# to data/logs/continuity.log (ids and counts, never decision text);
+# /next/debug shows the selector output and that log for COPY FOR CLAUDE CODE.
+
+_FOCUS_ACTION_TYPES = {"review": "review", "finish": "continue", "open_pr": "continue", "start": "continue",
+                       "plan": "continue", "decide": "decision", "wait": "decision", "verify": "verify"}
+
+
+def _login() -> str:
+    return session.get("github_user") or "local"
+
+
+def _landing_url() -> str:
+    try:
+        store = models.get_continuity()
+        if continuity.settings_for(store, _login()).get("landing") == "next":
+            return url_for("do_next")
+    except Exception:  # noqa: BLE001 - a bad store must never block login
+        logger.exception("focus: landing preference unreadable")
+    return url_for("dashboard")
+
+
+def _machine_label() -> str:
+    try:
+        import socket
+        return socket.gethostname()[:80]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _budget_arg(default: int) -> int:
+    try:
+        b = int(request.values.get("budget", default))
+    except (TypeError, ValueError):
+        return default
+    return b if b in continuity.BUDGETS else default
+
+
+def _focus_state(store: dict, login: str, budget: int | None = None, proposed: dict | None = None) -> dict:
+    """Everything the strip shows, computed without writing anything."""
+    now = continuity.now_utc()
+    tasks = continuity.tasks_for(store, login)
+    settings = continuity.settings_for(store, login)
+    cached = models.get_inflight()
+    evidence, complete, as_of = focus.build_evidence(tasks, cached, models.get_continuity_evidence(), now)
+    result = focus.select_focus(
+        tasks, evidence, settings, now, budget_minutes=budget or settings["budget"],
+        evidence_complete=complete, evidence_as_of=as_of, proposed_start=proposed,
+        intents=store.get("intents", {}), active_id=store.get("active", {}).get(login, ""))
+    groups = {"needs": [], "verify": [], "backlog": []}
+    for t in result["owner_actions"]:
+        if t["id"] in {x["id"] for x in result["snoozed"]}:
+            continue
+        if t["action_type"] == "decision" or focus.deadline_at_risk(t, now):
+            groups["needs"].append(t)
+        elif t["action_type"] in ("review", "verify"):
+            groups["verify"].append(t)
+        else:
+            groups["backlog"].append(t)
+    active_id = store.get("active", {}).get(login, "")
+    active = store["tasks"].get(active_id) if active_id in store.get("tasks", {}) else None
+    if active and active.get("owner_login") != login:
+        active = None
+    return {"result": result, "evidence": evidence, "settings": settings, "groups": groups,
+            "active": active, "now": now, "tasks_by_id": {t["id"]: t for t in tasks},
+            "ideas": continuity.ideas_for(store, login), "undo": continuity.latest_undo(store, login),
+            "conflicts": [x for x in store.get("conflicts", [])
+                          if store["tasks"].get(x.get("task_id"), {}).get("owner_login") == login][-5:]}
+
+
+def _focus_view(store: dict, login: str, selected_id: str = "", budget: int | None = None,
+                proposed: dict | None = None) -> dict:
+    state = _focus_state(store, login, budget, proposed)
+    selected = state["tasks_by_id"].get(selected_id) or state["active"]
+    card = None
+    if selected:
+        card = continuity.return_card(selected, state["evidence"].get(selected["id"]), state["now"])
+    state.update(selected=selected, card=card,
+                 handoff=continuity.build_handoff(selected) if selected else "",
+                 opened_at=int(time.time() * 1000))
+    return state
+
+
+def _focus_back(task_id: str = "", **extra):
+    budget = request.values.get("budget")
+    params = {k: v for k, v in {"task": task_id or None, "budget": budget or None,
+                                "group": request.values.get("group") or None, **extra}.items() if v}
+    return redirect(url_for("do_next", **params) + "#focus")
+
+
+def _pilot_action(action: str, task_id: str = ""):
+    """Time from opening Next Up to a deliberate action (pilot measure)."""
+    try:
+        opened = int(request.values.get("opened_at", "0"))
+    except ValueError:
+        opened = 0
+    ms = int(time.time() * 1000) - opened if opened else None
+    if ms is not None and (ms < 0 or ms > 6 * 3600 * 1000):
+        ms = None
+    models.log_pilot_event("first_action", action=action, task=task_id, ms_since_open=ms)
+
+
+def _focus_mutate(event: str, task_id: str, fn):
+    """Run fn(store) as one atomic change, log it, and turn refusals into a
+    flash. Returns fn's result or None on refusal."""
+    login = _login()
+    try:
+        result = models.update_continuity(fn)
+    except continuity.Conflict as e:
+        models.log_continuity_event("conflict", action=event, task=task_id, login=login)
+        flash(f"{e} Your change was kept aside, not applied. Reload to see the latest, then try again.", "error")
+        return None
+    except continuity.NotAllowed as e:
+        models.log_continuity_event("refused", action=event, task=task_id, reason=str(e)[:200])
+        flash(str(e), "error")
+        return None
+    except KeyError:
+        models.log_continuity_event("missing", action=event, task=task_id)
+        flash("That task no longer exists. Reload Next Up.", "error")
+        return None
+    models.log_continuity_event(event, task=task_id, login=login)
+    _pilot_action(event, task_id)
+    return result if result is not None else True
+
+
+def _resolve_start_name(name: str) -> tuple[dict | None, str]:
+    """A scanned repo (by owner/name, or a bare name only one owner uses),
+    or an idea. Returns (repo or None, project_id)."""
+    repos = _scan_results.get("repos", []) if _scan_results else []
+    repo = None
+    if "/" in name:
+        repo = resolver.find_repo(repos, full_name=name.strip())
+    elif name.strip() and name.strip() not in resolver.ambiguous_names(repos):
+        repo = next((r for r in repos if r.get("name", "").lower() == name.strip().lower()), None)
+    if repo:
+        return repo, resolver.repo_key(repo)
+    return None, continuity.idea_project_id(name)
+
+
+@app.route("/focus/task", methods=["POST"])
+@_require_auth
+def focus_task_create():
+    """Create a task (from a Do next row, or the new-task form) and select it.
+    A Do next row that already has an open task selects that task instead."""
+    login, now = _login(), continuity.now_utc()
+    f = request.form
+    full = f.get("full_name", "").strip()
+    repo = _find_repo_by_name(full) if full else None
+    action_type = _FOCUS_ACTION_TYPES.get(f.get("action_type", ""), f.get("action_type", "continue"))
+    source = {"kind": f.get("source", "manual")[:20], "tier": f.get("tier", "")[:20],
+              "action_id": f.get("action_id", "")[:20], "branch": f.get("branch", "")[:200]}
+    deadline = {"date": f.get("deadline", ""), "lead_days": f.get("lead_days", "0")} if f.get("deadline") else None
+
+    def fn(store):
+        for t in continuity.tasks_for(store, login):
+            if t["state"] in ("done", "cancelled") or not repo:
+                continue
+            same_repo = t["repo_key"] == resolver.repo_key(repo)
+            if same_repo and ((source["branch"] and t["branch"] == source["branch"]) or
+                              (source["action_id"] and t["source"].get("action_id") == source["action_id"])):
+                continuity.select(store, login, t["id"])
+                return t
+        task = continuity.new_task(
+            store, login, now=now, title=f.get("title", ""),
+            repo_key=resolver.repo_key(repo) if repo else "",
+            repo_full_name=repo.get("full_name", "") if repo else "",
+            project_id=resolver.repo_key(repo) if repo else continuity.idea_project_id(f.get("title", "")),
+            branch=source["branch"], goal=f.get("goal", ""), action_type=action_type,
+            next_action=f.get("next_action", ""), owner_minutes=f.get("owner_minutes") or None,
+            acceptance=[x for x in f.get("acceptance", "").splitlines()],
+            plan={"url": f.get("plan_url", "")}, deadline=deadline,
+            priority_reason=f.get("why", ""), source=source)
+        continuity.select(store, login, task["id"])
+        return task
+    if full and not repo:
+        flash(f"'{full}' isn't in the latest scan (or two owners share that name). Run a scan, then try again.", "error")
+        return _focus_back()
+    task = _focus_mutate("task_create", "", fn)
+    return _focus_back(task["id"] if isinstance(task, dict) else "")
+
+
+@app.route("/focus/task/<task_id>/<action>", methods=["POST"])
+@_require_auth
+def focus_task_action(task_id, action):
+    login, now = _login(), continuity.now_utc()
+    f = request.form
+    rev = f.get("rev")
+    machine = _machine_label()
+    undo_holder: dict = {}
+
+    def run(store):
+        if action == "select":
+            continuity.select(store, login, task_id)
+            return True
+        if action == "decide":
+            t = continuity.get_task(store, login, task_id)
+            said = continuity.normalize_name(f.get("text", ""))
+            if said and any(continuity.normalize_name(d["text"]) == said for d in continuity.current_decisions(t)):
+                models.log_pilot_event("repeat_decision", task=task_id)
+            return continuity.decide(store, login, task_id, rev, now, f.get("text", ""), f.get("supersedes", ""))
+        if action == "checkpoint":
+            return continuity.save_checkpoint(store, login, task_id, rev, now, f.get("text", ""), machine)
+        if action == "defer":
+            ev = focus.build_evidence([continuity.get_task(store, login, task_id)], models.get_inflight(),
+                                      models.get_continuity_evidence(), now)[0].get(task_id)
+            return continuity.defer(store, login, task_id, rev, now, f.get("until", ""), f.get("waiting_on", ""),
+                                    continuity.evidence_signature(ev))
+        if action == "ack":
+            models.log_pilot_event("dismissed_alert", task=task_id)
+            return continuity.acknowledge(store, login, task_id, rev, now, f.get("signature", ""))
+        if action == "verify":
+            checked = [int(x) for x in f.getlist("checked") if x.isdigit()]
+            return continuity.verify(store, login, task_id, rev, now, checked, f.get("environment", ""),
+                                     f.get("version", ""), close=f.get("close") == "1")
+        if action == "cancel":
+            return continuity.cancel(store, login, task_id, rev, now, f.get("reason", ""))
+        if action == "park":
+            task, uid = continuity.park(store, login, task_id, rev, now, f.get("checkpoint", ""),
+                                        f.get("revisit_on", ""), machine)
+            undo_holder["id"] = uid
+            return task
+        if action == "restore":
+            return continuity.restore(store, login, task_id, rev, now)
+        if action == "handoff":
+            return continuity.hand_off(store, login, task_id, rev, now)
+        if action == "take-back":
+            return continuity.take_back(store, login, task_id, rev, now)
+        if action == "edit":
+            fields = {k: f.get(k) for k in ("title", "goal", "next_action", "priority_reason", "action_type",
+                                             "branch", "plan_url") if k in f}
+            if "owner_minutes" in f:
+                fields["owner_minutes"] = f.get("owner_minutes") or None
+            if "acceptance" in f:
+                fields["acceptance"] = f.get("acceptance", "").splitlines()
+            if "deadline" in f:
+                fields["deadline"] = ({"date": f.get("deadline"), "lead_days": f.get("lead_days", "0"),
+                                       "protected": f.get("protected", "1") == "1"} if f.get("deadline") else None)
+            fields["pinned"] = f.get("pinned") == "1"
+            fields["others_waiting"] = f.get("others_waiting") == "1"
+            return continuity.update_fields(store, login, task_id, rev, now, **fields)
+        raise continuity.NotAllowed("Unknown action.")
+
+    if action not in ("select", "decide", "checkpoint", "defer", "ack", "verify", "cancel", "park", "restore",
+                      "handoff", "take-back", "edit"):
+        abort(404)
+    ok = _focus_mutate(action.replace("-", "_"), task_id, run)
+    if ok and action == "park":
+        flash("Parked with its checkpoint.", "success")
+    if ok and action == "verify" and f.get("close") == "1":
+        flash("Verified and closed.", "success")
+    return _focus_back(task_id if action not in ("cancel",) else "")
+
+
+@app.route("/focus/start", methods=["POST"])
+@_require_auth
+def focus_start():
+    """The ONLY place a challenge can appear: an explicit start of a new
+    project. Choices, in order: save the idea and open a fitting action;
+    park a named project and start this one; save the idea only; start
+    anyway (no reason asked). Urgent starts are always allowed."""
+    login, now = _login(), continuity.now_utc()
+    f = request.form
+    name = (f.get("name") or "").strip()[:120]
+    if not name:
+        flash("Name the new project or idea.", "error")
+        return _focus_back()
+    urgent = f.get("urgent") == "1"
+    choice = f.get("choice", "")
+    repo, project_id = _resolve_start_name(name)
+    iid = continuity.intent_id(login, name, now)
+    title = f"Plan {repo['name'] if repo else name}: define the first outcome"
+    new_kwargs = dict(title=title, project_id=project_id,
+                      repo_key=resolver.repo_key(repo) if repo else "",
+                      repo_full_name=repo.get("full_name", "") if repo else "",
+                      action_type="continue", owner_minutes=20,
+                      next_action="Write what would count as a successful first version.",
+                      priority_reason="You chose to start this project.",
+                      source={"kind": "start", "urgent": urgent})
+
+    store = models.get_continuity()
+    existing = [t for t in continuity.tasks_for(store, login)
+                if t.get("project_id") == project_id and t["state"] not in ("done", "cancelled")]
+    if existing:
+        # Reopening existing work is never challenged.
+        tid = existing[0]["id"]
+        _focus_mutate("start_existing", tid, lambda s: continuity.select(s, login, tid))
+        return _focus_back(tid)
+
+    def start(s, decided: str):
+        t = continuity.new_task(s, login, now=now, **new_kwargs)
+        continuity.drop_idea(s, login, name)
+        continuity.select(s, login, t["id"])
+        continuity.record_intent(s, iid, name, decided, now)
+        return t
+
+    if choice == "save":
+        models.log_pilot_event("advice_choice", choice="save")
+        _focus_mutate("idea_saved", "", lambda s: (continuity.save_idea(s, login, name, now),
+                                                   continuity.record_intent(s, iid, name, "saved", now)))
+        flash(f"Saved “{name}” for later.", "success")
+        return _focus_back()
+    if choice == "open":
+        models.log_pilot_event("advice_choice", choice="open")
+        target = f.get("task_id", "")
+
+        def open_fit(s):
+            continuity.save_idea(s, login, name, now)
+            continuity.record_intent(s, iid, name, "opened", now)
+            continuity.select(s, login, target)
+            return True
+        _focus_mutate("idea_saved_open", target, open_fit)
+        return _focus_back(target)
+    if choice == "swap":
+        models.log_pilot_event("advice_choice", choice="swap")
+        out_id = f.get("out_id", "")
+        holder: dict = {}
+
+        def do_swap(s):
+            t, uid = continuity.swap(s, login, out_id, f.get("out_rev"), now, f.get("checkpoint", ""),
+                                     f.get("revisit_on", ""), new_kwargs, _machine_label())
+            continuity.drop_idea(s, login, name)
+            continuity.record_intent(s, iid, name, "swap", now)
+            holder["undo"] = uid
+            return t
+        t = _focus_mutate("swap", out_id, do_swap)
+        if not isinstance(t, dict):
+            # Never lose the new idea because the swap couldn't apply.
+            models.update_continuity(lambda s: continuity.save_idea(s, login, name, now))
+            flash(f"“{name}” is saved in your ideas. Reconcile the parked project, then start it again.", "error")
+            return _focus_back(out_id)
+        flash("Swapped. Undo is available until either task changes.", "success")
+        return _focus_back(t["id"])
+    if choice == "anyway":
+        models.log_pilot_event("advice_choice", choice="anyway")
+        t = _focus_mutate("start_anyway", "", lambda s: start(s, "start_anyway"))
+        return _focus_back(t["id"] if isinstance(t, dict) else "")
+
+    proposed = {"name": name, "project_id": project_id, "urgent": urgent, "intent_id": iid}
+    state = _focus_state(store, login, _budget_arg(continuity.settings_for(store, login)["budget"]), proposed)
+    advice = state["result"]["advice"]
+    models.log_continuity_event("start_check", login=login, show=advice["show"], reason=advice["reason"],
+                                count=state["result"]["project_count"], limit=state["result"]["limit"],
+                                complete=state["result"]["complete"])
+    if not advice["show"]:
+        t = _focus_mutate("start", "", lambda s: start(s, "urgent" if urgent else "started"))
+        return _focus_back(t["id"] if isinstance(t, dict) else "")
+    models.log_pilot_event("advice_shown", count=advice["count"], limit=state["result"]["limit"])
+    challenge = {"name": name, "urgent": urgent, "fit": focus.best_fitting_action(state["result"]),
+                 "swaps": state["result"]["eligible_swaps"][:3], "count": advice["count"],
+                 "would_be": advice["would_be"], "limit": state["result"]["limit"]}
+    return do_next(challenge=challenge)
+
+
+@app.route("/focus/idea", methods=["POST"])
+@_require_auth
+def focus_idea():
+    login, now = _login(), continuity.now_utc()
+    name = (request.form.get("name") or "").strip()
+    if request.form.get("drop") == "1":
+        _focus_mutate("idea_dropped", "", lambda s: continuity.drop_idea(s, login, name))
+    else:
+        if _focus_mutate("idea_saved", "", lambda s: continuity.save_idea(s, login, name, now,
+                                                                     request.form.get("note", ""))):
+            flash("Idea saved. Nothing was started.", "success")
+    return _focus_back()
+
+
+@app.route("/focus/undo", methods=["POST"])
+@_require_auth
+def focus_undo():
+    login, now = _login(), continuity.now_utc()
+    uid = request.form.get("undo_id", "")
+    result = {}
+
+    def fn(store):
+        result["r"] = continuity.undo(store, login, uid, now)
+        return True
+    _focus_mutate("undo", uid, fn)
+    r = result.get("r")
+    if r == "ok":
+        flash("Undone.", "success")
+    elif r == "conflict":
+        flash("Can't undo: one of those tasks changed since. Nothing was changed.", "error")
+    elif r == "missing":
+        flash("Nothing to undo.", "error")
+    return _focus_back()
+
+
+@app.route("/focus/settings", methods=["POST"])
+@_require_auth
+def focus_settings():
+    login, now = _login(), continuity.now_utc()
+    f = request.form
+    changes: dict = {}
+    if f.get("limit", "").isdigit():
+        changes["limit"] = int(f["limit"])
+    if "advice" in f:
+        changes["advice"] = f.get("advice") == "1"
+    if f.get("snooze_days", "").isdigit():
+        days = int(f["snooze_days"])
+        changes["snoozed_until"] = continuity.iso(now + datetime.timedelta(days=days)) if days else ""
+    if f.get("landing") in ("repos", "next"):
+        changes["landing"] = f["landing"]
+    if f.get("budget", "").isdigit() and int(f["budget"]) in continuity.BUDGETS:
+        changes["budget"] = int(f["budget"])
+    _focus_mutate("settings", "", lambda s: continuity.update_settings(s, login, **changes))
+    return _focus_back(request.form.get("task", ""))
+
+
+@app.route("/next/debug")
+@_require_auth
+def focus_debug():
+    """Selector output and the continuity log, ready to paste into Claude
+    Code. Read only. No decision or checkpoint text appears here."""
+    store = models.get_continuity()
+    state = _focus_state(store, _login())
+    r = state["result"]
+
+    def brief(t):
+        return {"id": t["id"], "ref": t["ref"], "state": t["state"], "type": t["action_type"],
+                "project": t["project_id"], "minutes": t["owner_minutes"], "rev": t["rev"],
+                "deadline": (t.get("deadline") or {}).get("date", ""), "pinned": t["pinned"],
+                "evidence": {k: v for k, v in (state["evidence"].get(t["id"]) or {}).items()
+                             if k in ("source", "observed_at", "complete", "pr", "ci")}}
+    payload = {
+        "app": "RepoDoctor2", "generated_at": continuity.iso(state["now"]), "login": _login(),
+        "scan_time": (_scan_results or {}).get("scanned_at", ""),
+        "settings": state["settings"], "complete": r["complete"], "as_of": r["as_of"],
+        "project_count": r["project_count"], "limit": r["limit"], "action_count": r["action_count"],
+        "known_minutes": r["known_minutes"], "unknown_estimates": r["unknown_estimates"],
+        "picks": [{"ref": p["task"]["ref"], "reason": p["rank_reason"]} for p in r["picks"]],
+        "too_long_for_budget": r["too_long_for_budget"],
+        "protected": [{"ref": p["task"]["ref"], "days": p["days"]} for p in r["protected_dates"]],
+        "eligible_swaps": [t["ref"] for t in r["eligible_swaps"]],
+        "tasks": [brief(t) for t in continuity.tasks_for(store, _login())],
+        "conflicts": len(state["conflicts"]),
+    }
+    log = models.tail_continuity_log(200)
+    text = ("RepoDoctor2 Focus debug\n\n" + _json.dumps(payload, indent=2, default=str)
+            + "\n\nLast continuity.log lines:\n" + "\n".join(_json.dumps(x, default=str) for x in log))
+    return render_template("focus_debug.html", payload=payload, log=log, text=text)
+
+def _pilot_summary() -> dict | None:
+    """The Friday pilot numbers. Read only; a bad log never breaks a page."""
+    try:
+        return pilot.summarize(models.tail_pilot_log(5000), models.get_continuity(), _login(),
+                               continuity.now_utc())
+    except Exception:  # noqa: BLE001
+        logger.exception("pilot: summary failed")
+        return None
+
+
+@app.route("/next/pilot")
+@_require_auth
+def focus_pilot():
+    """The one-week Focus pilot: did Next Up get you to a deliberate action
+    quickly, and did it keep new ideas from scattering the week? Read only."""
+    week = _pilot_summary()
+    text = "RepoDoctor2 Focus pilot (last 7 days)\n\n" + _json.dumps(week, indent=2, default=str)
+    return render_template("focus_pilot.html", pilot_week=week, text=text,
+                           settings=continuity.settings_for(models.get_continuity(), _login()))
+
+# --- END Focus + continuity ---
 
 
 def _review_data(scan: dict, active_group: str, groups: dict):
@@ -2464,7 +2987,8 @@ def weekly_review():
     scan = _scan_results
     groups = models.get_groups()
     active_group = _resolve_active_group(groups)
-    ctx = dict(groups=groups, active_group=active_group, scan_results=scan)
+    ctx = dict(groups=groups, active_group=active_group, scan_results=scan, pilot_week=_pilot_summary(),
+               pilot_friday=pilot.is_friday(continuity.now_utc()))
     if not scan:
         return render_template("review.html", all_repos_count=0, **ctx)
     t0 = time.monotonic()

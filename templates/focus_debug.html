@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}RepoDoctor — Focus debug{% endblock %}
+{% block content %}
+<div class="page-header">
+    <h1>Focus debug</h1>
+    <div class="page-actions">
+        <button type="button" class="btn btn-primary js-copy-prompt" data-prompt="{{ text }}">COPY FOR CLAUDE CODE</button>
+        <a href="{{ url_for('do_next') }}#focus" class="btn btn-secondary">BACK TO NEXT UP</a>
+    </div>
+</div>
+<p class="projects-hint">What the Focus selector sees right now, and the last 200 lines of <code>data/logs/continuity.log</code>. No decision or checkpoint text is shown or logged. Paste this into Claude Code when a pick, count or warning looks wrong.</p>
+<pre class="debug-log">{{ text }}</pre>
+<script>
+document.addEventListener('click', function (e) {
+    var btn = e.target.closest && e.target.closest('.js-copy-prompt');
+    if (btn) window.copyToClipboard(btn.getAttribute('data-prompt'), btn);
+});
+</script>
+{% endblock %}

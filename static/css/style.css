@@ -6747,3 +6747,95 @@ main .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .snapshot-phone-body .snapshot-steps { flex: 1 1 16rem; margin-top: 0; }
 .snapshot-qr { flex: 0 0 auto; line-height: 0; }
 .snapshot-qr svg { display: block; max-width: 100%; height: auto; border-radius: 4px; }
+
+/* ================================================================
+   Focus strip (Next Up): what deserves your time, the selected task,
+   the new-project challenge. Same tokens as the rest of the app.
+   ================================================================ */
+.inline-form { display: inline-flex; align-items: center; gap: 6px; margin: 0; }
+.btn-link {
+  background: none; border: 0; padding: 0; font: inherit; color: var(--text-primary);
+  text-decoration: underline; cursor: pointer;
+}
+.btn-link:hover { color: var(--green-100); }
+.btn-link:focus-visible, .focus summary:focus-visible { outline: 2px solid var(--green-100); outline-offset: 2px; }
+
+.focus { margin: 0 0 var(--space-xl); scroll-margin-top: 80px; }
+.focus h2 { font-size: 1.15rem; margin: 0; color: var(--text-primary); }
+.focus h3 { font-size: 1rem; margin: 6px 0 8px; color: var(--text-primary); overflow-wrap: anywhere; }
+.focus h4 { font-size: 0.8rem; margin: var(--space-md) 0 6px; text-transform: uppercase; letter-spacing: 0.06em; }
+.focus ul { margin: 0; padding-left: 1.1em; }
+.focus li { margin: 4px 0; font-size: 0.82rem; overflow-wrap: anywhere; }
+.focus-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: var(--space-md); }
+.focus-budget { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.focus-tag { font-size: 0.7rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--green-100); }
+.focus-amber, .focus-tag.focus-amber { color: var(--amber-100); }
+.focus-muted { color: var(--text-secondary); font-size: 0.75rem; }
+.focus-note { color: var(--text-secondary); font-size: 0.75rem; line-height: 1.5; margin: 6px 0; max-width: 70ch; }
+.focus-warn {
+  margin: 0 0 var(--space-md); padding: 8px 12px; font-size: 0.78rem; line-height: 1.5;
+  color: var(--tk-amber-fg); background: var(--tk-amber-bg); border: 1px solid var(--tk-amber-bd); border-radius: var(--radius-md);
+}
+.focus-undo { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 0 var(--space-md); font-size: 0.8rem; }
+.focus-grid { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr); gap: var(--space-md); align-items: start; }
+.focus-main { display: grid; gap: 12px; min-width: 0; }
+.focus-card, .focus-side, .focus-challenge, .focus-all {
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 14px 16px; min-width: 0;
+}
+.focus-hero { border-color: var(--green-80); box-shadow: inset 3px 0 0 var(--green-100); }
+.focus-empty p { font-size: 0.82rem; color: var(--text-secondary); margin: 0; }
+.focus-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; }
+.focus-reason { font-size: 0.8rem; color: var(--text-secondary); margin: 0 0 6px; max-width: 75ch; }
+.focus-next { font-size: 0.85rem; color: var(--text-primary); margin: 0 0 10px; max-width: 75ch; }
+.focus-return { margin: 0 0 10px; display: grid; grid-template-columns: minmax(9em, max-content) minmax(0, 1fr); gap: 6px 14px; font-size: 0.82rem; }
+.focus-return dt { color: var(--text-secondary); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; padding-top: 2px; }
+.focus-return dd { margin: 0; line-height: 1.5; overflow-wrap: anywhere; }
+.focus-return dd.focus-next { font-weight: 600; margin: 0; }
+.focus-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+.focus-panel { border-top: 1px solid var(--border); padding-top: 8px; margin-top: 8px; }
+.focus summary { cursor: pointer; font-size: 0.82rem; font-weight: 600; color: var(--text-primary); padding: 4px 0; }
+.focus-form { display: grid; gap: 4px; margin: 8px 0 4px; max-width: 60ch; }
+.focus-form label { font-size: 0.72rem; color: var(--text-secondary); margin-top: 4px; }
+.focus-form input:not([type=checkbox]), .focus-form textarea, .focus-form select {
+  width: 100%; font: inherit; font-size: 0.82rem; color: var(--text-primary); background: var(--bg-deep);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 8px;
+}
+.focus-form input:focus, .focus-form textarea:focus, .focus-form select:focus { outline: 2px solid var(--green-80); outline-offset: 0; }
+.focus-form .btn { justify-self: start; margin-top: 6px; }
+.focus-check { display: flex; gap: 8px; align-items: flex-start; font-size: 0.8rem !important; color: var(--text-primary) !important; }
+.focus-inline-idea { margin-top: var(--space-md); }
+.focus-side { display: grid; gap: 6px; }
+.focus-meter { height: 6px; background: var(--border); border-radius: 6px; overflow: hidden; margin: 6px 0 2px; }
+.focus-meter div { height: 100%; background: var(--green-100); }
+.focus-meter div.is-over { background: var(--amber-100); }
+.focus-dates { list-style: none; padding-left: 0 !important; }
+.focus-dates a, .focus-all a { color: var(--text-primary); }
+.focus-all { padding: 10px 14px; }
+.focus-challenge { border-color: var(--amber-100); margin-bottom: var(--space-md); }
+.focus-challenge h2 { margin: 6px 0; }
+.focus-choices { display: grid; gap: 10px; margin-top: 10px; }
+.focus-choices form { margin: 0; }
+.focus-choice { display: block; width: 100%; text-align: left; white-space: normal; }
+.focus-swap summary.btn { list-style: none; }
+.focus-swap summary::-webkit-details-marker { display: none; }
+.dn-inventory-title { font-size: 1rem; margin: var(--space-lg) 0 var(--space-sm); color: var(--text-primary); }
+.resume-no-session { font-size: 0.78rem; color: var(--text-secondary); margin: 8px 0 0; }
+.resume-other-sessions { margin-top: 10px; font-size: 0.8rem; }
+.resume-other-sessions ul { list-style: none; padding: 0; margin: 6px 0 0; display: grid; gap: 6px; }
+
+@media (max-width: 740px) {
+  .focus-grid { grid-template-columns: minmax(0, 1fr); }
+  .focus-return { grid-template-columns: minmax(0, 1fr); }
+  .focus .btn, .focus summary, .focus-form input, .focus-form select, .focus-form textarea { min-height: 44px; }
+  .focus .btn-sm { padding-left: 14px; padding-right: 14px; }
+  .focus .btn-link { min-height: 44px; }
+  .dn-actions .inline-form .btn { min-height: 44px; }
+}
+/* --- END Focus strip --- */
+
+/* Focus pilot panel (Weekly review on Fridays, /next/pilot) */
+.pilot-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 6px 0 10px; }
+.pilot-stat { background: var(--bg-deep); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 10px 12px; display: grid; gap: 2px; }
+.pilot-num { font-size: 1.35rem; font-weight: 700; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.pilot-label { font-size: 0.72rem; color: var(--text-secondary); }
+.pilot-card { margin-bottom: var(--space-lg); }

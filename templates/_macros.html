@@ -63,7 +63,7 @@
 {# One ranked Do next row (nextup.build_do_next item). Used by Do next and
    the Weekly review. `x.prompt` is copied with the shared copyToClipboard via
    the delegated .js-copy-prompt handler on each page. #}
-{% macro do_next_item(x, show_rank=True) -%}
+{% macro do_next_item(x, show_rank=True, focus_form=False) -%}
 <li class="dn-item dn-tier-{{ x.tier }}">
     {% if show_rank %}<span class="dn-rank" aria-hidden="true">{{ x.rank }}</span>{% endif %}
     <div class="dn-body">
@@ -82,6 +82,26 @@
             {% if x.prompt %}
             <button type="button" class="btn btn-sm btn-outline js-copy-prompt" data-prompt="{{ x.prompt }}"
                     title="Copy a ready-to-paste prompt for a fresh Claude Code session">COPY PROMPT</button>
+            {% endif %}
+            {% if focus_form and x.repo_key and x.tier != 'cleanup' %}
+            {% set fkey = x.repo_key ~ ('|b|' ~ x.branch if x.branch else '|a|' ~ (x.action_id or '')) %}
+            {% if focus_tasks_for and focus_tasks_for.get(fkey) %}
+            <a href="{{ url_for('do_next', task=focus_tasks_for[fkey]) }}#focus" class="btn btn-sm btn-outline">IN FOCUS ↑</a>
+            {% else %}
+            <form method="POST" action="{{ url_for('focus_task_create') }}" class="inline-form">
+                <input type="hidden" name="full_name" value="{{ x.full_name }}">
+                <input type="hidden" name="title" value="{{ (x.repo ~ ': ' ~ x.title)[:160] }}">
+                <input type="hidden" name="action_type" value="{{ x.action_type }}">
+                <input type="hidden" name="next_action" value="{{ x.why }}">
+                <input type="hidden" name="branch" value="{{ x.branch }}">
+                <input type="hidden" name="action_id" value="{{ x.action_id or '' }}">
+                <input type="hidden" name="tier" value="{{ x.tier }}">
+                <input type="hidden" name="source" value="do_next">
+                <input type="hidden" name="why" value="{{ x.label }} on Do next.">
+                {% if active_group %}<input type="hidden" name="group" value="{{ active_group }}">{% endif %}
+                <button type="submit" class="btn btn-sm btn-outline" title="Make this one of your Focus tasks">WORK ON THIS</button>
+            </form>
+            {% endif %}
             {% endif %}
             {% if x.age_days is not none and x.tier in ('merge', 'finish', 'open_pr', 'decide') %}
             <span class="dn-age">{{ 'today' if x.age_days == 0 else (x.age_days ~ ' day' ~ ('' if x.age_days == 1 else 's') ~ ' ago') }}</span>

@@ -1,0 +1,22 @@
+{# Focus pilot numbers for the last 7 days. Expects pilot_week (pilot.summarize) or None. #}
+{% if pilot_week %}
+{% set p = pilot_week %}
+<div class="pilot-grid">
+    <div class="pilot-stat"><span class="pilot-num">{{ p.completed }}</span><span class="pilot-label">tasks completed</span></div>
+    <div class="pilot-stat"><span class="pilot-num">{{ p.ideas_kept }}</span><span class="pilot-label">ideas saved, not started</span></div>
+    <div class="pilot-stat"><span class="pilot-num">{{ p.median_ms|pilot_seconds }}</span><span class="pilot-label">median open → first action</span></div>
+    <div class="pilot-stat"><span class="pilot-num">{% if p.quick_share is none %}–{% else %}{{ p.quick_share }}%{% endif %}</span><span class="pilot-label">actions under 30 seconds</span></div>
+    <div class="pilot-stat"><span class="pilot-num">{{ p.repeat_decisions }}</span><span class="pilot-label">repeated decisions</span></div>
+    <div class="pilot-stat"><span class="pilot-num">{{ p.dismissed }}</span><span class="pilot-label">alerts dismissed</span></div>
+</div>
+<p class="focus-note">
+    Opened Next Up {{ p.opens }} time{{ '' if p.opens == 1 else 's' }} · {{ p.actions }} deliberate action{{ '' if p.actions == 1 else 's' }}
+    · new-project check shown {{ p.advice_shown }} time{{ '' if p.advice_shown == 1 else 's' }}{% if p.advice_choices %}
+    ({% for k, v in p.advice_choices|dictsort %}{{ {'save': 'saved idea', 'open': 'saved and opened a fitting task', 'swap': 'swapped', 'anyway': 'started anyway'}.get(k, k) }} {{ v }}{{ ', ' if not loop.last }}{% endfor %}){% endif %}
+    {% if p.cancelled %}· {{ p.cancelled }} cancelled{% endif %}
+    {% if p.no_next_step %}· {{ p.no_next_step }} open{{ '' if p.no_next_step == 1 else 's' }} with no next step written{% endif %}
+    {% if p.conflicts %}· {{ p.conflicts }} edit{{ '' if p.conflicts == 1 else 's' }} refused because another tab changed the task{% endif %}
+</p>
+{% else %}
+<p class="focus-note">No pilot numbers yet. They come from opening Next Up and acting on a task.</p>
+{% endif %}

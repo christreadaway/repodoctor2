@@ -14,6 +14,10 @@
 
 {{ next_up_subnav('next') }}
 
+{% include "_focus_strip.html" %}
+
+<h2 class="dn-inventory-title" id="inventory">Everything actionable</h2>
+
 {% if not scan_results %}
 <div class="onboarding">
     <div class="onboarding-welcome">
@@ -64,7 +68,7 @@
 <ol class="dn-list">
     {% for x in result['items'] %}
     {% if x.tier != ns.tier %}{% set ns.tier = x.tier %}<li class="dn-anchor" id="tier-{{ x.tier }}" aria-hidden="true"></li>{% endif %}
-    {{ do_next_item(x) }}
+    {{ do_next_item(x, focus_form=True) }}
     {% endfor %}
 </ol>
 

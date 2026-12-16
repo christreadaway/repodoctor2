@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}RepoDoctor — Focus pilot{% endblock %}
+{% block content %}
+<div class="page-header">
+    <h1>Focus pilot · last 7 days</h1>
+    <div class="page-actions">
+        <button type="button" class="btn btn-primary js-copy-prompt" data-prompt="{{ text }}">COPY FOR CLAUDE CODE</button>
+        <a href="{{ url_for('do_next') }}#focus" class="btn btn-secondary">BACK TO NEXT UP</a>
+    </div>
+</div>
+<p class="projects-hint">Did Next Up get you to a deliberate action quickly, and did new ideas wait instead of scattering the week? These numbers come from <code>data/logs/pilot.log</code> (timings and outcome codes only, never task text) and your saved tasks. Your project limit is {{ settings.limit }}; change it in Next Up settings.</p>
+<section class="focus-card pilot-card">
+    {% include "_pilot_panel.html" %}
+</section>
+<script>
+document.addEventListener('click', function (e) {
+    var btn = e.target.closest && e.target.closest('.js-copy-prompt');
+    if (btn) window.copyToClipboard(btn.getAttribute('data-prompt'), btn);
+});
+</script>
+{% endblock %}
