@@ -5019,12 +5019,34 @@ def resume_view(owner, name):
         "resume.html",
         scan_results=_scan_results,
         packet=packet,
+        focus_cards=_resume_focus_cards(f"{owner}/{name}", request.args.get("task", "")),
         markdown=resume.compose_markdown(packet, session.get("github_user", "")),
         groups=groups,
         active_group=_resolve_active_group(groups, persist=False),
         all_repos_count=len(_yesterday_repos()),
         repos=[],
     )
+
+
+def _resume_focus_cards(full_name: str, selected_id: str) -> list[dict]:
+    """This repo's open Focus tasks as compact return cards, the selected
+    one first. They come from continuity.json, so Resume's 14-day window and
+    the hosted packet caps never hide them. Read only."""
+    try:
+        store = models.get_continuity()
+        tasks = [t for t in continuity.tasks_for(store, _login())
+                 if (t.get("repo_full_name") or "").lower() == full_name.lower()
+                 and t["state"] not in ("done", "cancelled")]
+        if not tasks:
+            return []
+        now = continuity.now_utc()
+        evidence, _c, _a = focus.build_evidence(tasks, models.get_inflight(), models.get_continuity_evidence(), now)
+    except Exception:  # noqa: BLE001 - Resume must render without Focus
+        logger.exception("resume: focus cards failed")
+        return []
+    tasks.sort(key=lambda t: (t["id"] != selected_id, t["state"] != "open", t.get("updated_at", "")))
+    return [{"task": t, "card": continuity.return_card(t, evidence.get(t["id"]), now),
+             "agent": report.agent_status(t, evidence.get(t["id"]), now)} for t in tasks]
 
 
 @app.route("/resume/<owner>/<name>/export.md")

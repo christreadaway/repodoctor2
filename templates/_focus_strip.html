@@ -170,6 +170,7 @@
         <div class="focus-actions">
             {% if t.session_urls %}{{ open_session(t.session_urls[0]) }}{% endif %}
             <button type="button" class="btn btn-sm btn-outline js-copy-prompt" data-prompt="{{ fs.handoff }}" title="Copy the assignment for Claude Code on the web">COPY HANDOFF</button>
+            {% if t.repo_full_name and '/' in t.repo_full_name %}<a href="{{ url_for('resume_view', owner=t.repo_full_name.split('/')[0], name=t.repo_full_name.split('/')[1], task=t.id) }}" class="btn btn-sm btn-outline">RESUME PACKET</a>{% endif %}
             {% if card.has_news %}
             <form method="POST" action="{{ url_for('focus_task_action', task_id=t.id, action='ack') }}" class="inline-form">
                 {{ hidden(t) }}<input type="hidden" name="signature" value="{{ card.signature }}">

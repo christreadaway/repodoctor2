@@ -29,6 +29,29 @@
 
 <textarea id="resume-markdown" hidden readonly>{{ markdown }}</textarea>
 
+{% if focus_cards %}
+<section class="focus resume-focus" aria-label="Your Focus tasks in this repo">
+    {% for fc in focus_cards %}
+    {% set t = fc.task %}
+    <article class="focus-card {{ 'focus-hero' if loop.first and request.args.get('task') == t.id }}">
+        <div class="focus-row">
+            <span class="focus-tag">Focus · {{ {'decision': 'Decision', 'review': 'Review', 'verify': 'Verify', 'continue': 'Continue'}[t.action_type] }}</span>
+            <span class="focus-muted">{{ t.ref }}{% if t.state != 'open' %} · {{ fc.agent or {'parked': 'parked', 'waiting_other': 'waiting on ' ~ (t.waiting_on or 'someone')}.get(t.state, t.state) }}{% endif %}</span>
+        </div>
+        <h3>{{ t.title }}</h3>
+        <dl class="focus-return">
+            <dt>Why now</dt><dd>{{ fc.card.why_now }}</dd>
+            {% if fc.card.decided %}<dt>What we decided</dt><dd><ul>{% for d in fc.card.decided %}<li>{{ d.text }}</li>{% endfor %}</ul></dd>{% endif %}
+            <dt>Since you last acted</dt><dd>{{ fc.card.changed|join(' ') }}</dd>
+            {% if fc.card.checkpoint.text %}<dt>Where you stopped</dt><dd>{{ fc.card.checkpoint.text }}{% if fc.card.checkpoint.machine %} <span class="focus-muted">(on {{ fc.card.checkpoint.machine }})</span>{% endif %}</dd>{% endif %}
+            <dt>Next action</dt><dd class="focus-next">{{ fc.card.next_action }}</dd>
+        </dl>
+        <a href="{{ url_for('do_next', task=t.id) }}#focus" class="btn btn-sm btn-outline">OPEN IN NEXT UP</a>
+    </article>
+    {% endfor %}
+</section>
+{% endif %}
+
 {% if packet.errors %}
 <div class="reconnect-banner"><span class="reconnect-banner-icon">⚠</span>
     <span>Some sections couldn't be read from GitHub: {{ packet.errors|join(' · ') }}. The packet below is still usable; details in <code>data/logs/resume.log</code>.</span></div>
