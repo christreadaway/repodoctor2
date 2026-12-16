@@ -38,6 +38,16 @@
 
 {{ group_filter_bar('weekly_review', all_repos_count) }}
 
+{% if pilot_friday %}
+<section class="rv-section pilot-card" aria-labelledby="rv-pilot">
+    <div class="rv-head">
+        <h2 id="rv-pilot">Focus pilot · this week</h2>
+        <a href="{{ url_for('focus_pilot') }}" class="rv-more">Pilot detail →</a>
+    </div>
+    {% include "_pilot_panel.html" %}
+</section>
+{% endif %}
+
 {# 1. Shipped ------------------------------------------------------------ #}
 <section class="rv-section" aria-labelledby="rv-shipped">
     <div class="rv-head">

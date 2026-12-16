@@ -97,6 +97,21 @@ FUNCTIONAL_AREAS: list[dict] = [
 _AREA_KEYS = {a["key"] for a in FUNCTIONAL_AREAS}
 
 
+
+def _summary_for(summaries: dict, repo: dict):
+    """A Projects summary by owner/name, or by bare name only when the name
+    is not shared (the caller doesn't hold the whole repo list, so a bare
+    name is trusted only when the store has no owner/name entry for it)."""
+    import resolver
+    if not isinstance(summaries, dict):
+        return None
+    full = resolver.repo_full_name(repo)
+    if full in summaries:
+        return summaries[full]
+    name = repo.get("name", "")
+    shared = any(isinstance(k, str) and k.endswith("/" + name) for k in summaries)
+    return None if shared else summaries.get(name)
+
 def clean_tag(name: str) -> str | None:
     """Normalize a user- or AI-supplied tag name; None when unusable."""
     name = re.sub(r"\s+", " ", (name or "")).strip()
@@ -124,7 +139,7 @@ def one_liner(repo: dict, blurbs: dict, summaries: dict,
     blurb = (blurbs.get(full) or {}).get("summary")
     if blurb:
         return first_sentence(blurb), "blurb"
-    summ = (summaries.get(repo.get("name", "")) or {}).get("what_it_does")
+    summ = (_summary_for(summaries, repo) or {}).get("what_it_does")
     if summ:
         return first_sentence(summ), "summary"
     if repo.get("description"):
@@ -158,7 +173,7 @@ def build_view(repos: list[dict], groups: dict, blurbs: dict, summaries: dict,
     for r in repos:
         full = r.get("full_name") or f"{r.get('owner')}/{r.get('name')}"
         text, source = one_liner(r, blurbs, summaries, export)
-        summ = summaries.get(r.get("name", "")) or {}
+        summ = _summary_for(summaries, r) or {}
         entry = (export or {}).get(full) or {}
         rows[full] = {
             "full_name": full,

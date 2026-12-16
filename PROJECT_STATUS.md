@@ -1,8 +1,8 @@
 # RepoDoctor2 — Project Status
 
-**Last Updated:** 2026-12-08 (Session 27 — Portfolio export with current summaries and a protected share page)
-**Current Branch:** `claude/serene-thompson-l1m4aq` (Session 27, not yet on `main`; Sessions 23-26 are on `main`)
-**Overall Progress:** ~97%
+**Last Updated:** 2026-12-16 (Session 28 — Focus: one answer on every screen, the Next Up strip, reports back from Claude)
+**Current Branch:** `docs/focus-spec` (Session 28, not yet on `main`; Sessions 23-27 are on `main`)
+**Overall Progress:** ~97% (Focus pilot week next)
 
 ---
 
@@ -12,7 +12,29 @@ RepoDoctor2 is a Flask web app that visualizes all your GitHub repos: branch cou
 
 ---
 
-## Latest — Session 27 (2026-12-08)
+## Latest — Session 28 (2026-12-16)
+
+Built from `RepoDoctor2-build-plan.md` (four stages, all done) against `RepoDoctor2-focus-spec.md` and `RepoDoctor2-continuity-plan.md`.
+
+- **One answer on every screen (Stage 1).** A repo is identified by GitHub id, then owner/name, never by bare name. Two owners with a `demo` repo no longer share recaps, summaries, briefs or planned steps. Resume, Do next and the first prompt all come from one resolver (`resolver.py`): blocked work asks for a decision instead of "start", a waiting action says what it waits on, a stored prompt never overrides your status, a draft PR is never "ready to merge", Resume never borrows another branch's session link. A failed GitHub read is an error, not "no open PRs". A regenerated tracker keeps every row you made a decision on. The 12 acceptance tests in `tests/test_work_continuity.py` pass unmodified.
+- **Next Up strip (Stage 2).** "What deserves your time?" above Do next: up to three picks that fit 5, 20 or 60 minutes (one per project), the selected task's return card (why now, what we decided, what changed since you last acted, what is unverified, the next action), dates to protect, and your workload counted in projects that need you, default limit 3 (1 to 6 in settings). WORK ON THIS on any Do next row turns it into a task with a short reference like `RD-7K4Q`. COPY HANDOFF copies the assignment for Claude Code on the web.
+- **The challenge.** Only when you explicitly start a NEW project that takes you past your limit, Next Up offers, in order: save the idea and open a task that fits, park a project (with its checkpoint) and start, save the idea for later, or start anyway (no reason asked). Urgent starts, advice off or paused, incomplete GitHub data and an intent you already answered today never trigger it. A refresh or second tab never asks twice.
+- **Safe edits.** Every change carries the task's revision. A stale tab's change is refused, recorded and shown, never half-applied. Decisions are append-only (a new one can replace an old one). Park and swap have UNDO until either task changes. A page view never writes `~/.repodoctor/continuity.json` (tested byte for byte).
+- **Reports back from Claude (Stage 3).** The handoff asks Claude to put a report block in its draft PR. REFRESH REPORTS (and a once-a-minute poll while the page is open) links the PR only when the task reference is in its body, it is in the task's repo, not a fork, on the expected branch and not claimed by another task; otherwise you get "Link this PR?". Report text is treated as data (bidi and control characters stripped, 500-character fields, escaped). Tests reported on an older commit read "Previous revision passed"; CI comes from GitHub and is labeled verified. A "Decision needed" report puts the task back in your workload. Handed-off work reads Sent · start unconfirmed, Draft PR open, Report received or No recent update, and is never relaunched.
+- **Phone.** The snapshot gets a read-only Focus screen: picks, dates to protect and work with Claude, with observation times, labeled as a saved copy. No decision, checkpoint or report text leaves the Mac.
+- **Pilot week (Stage 4).** `data/logs/pilot.log` records timings and outcome codes only. Weekly review shows a Friday pilot panel (completed, ideas saved, median time from opening Next Up to an action, share under 30 seconds, repeated decisions, dismissed alerts); `/next/pilot` shows it any day. Resume shows the repo's open Focus tasks as compact cards, so the 14-day window and hosted caps never hide them.
+- **Debugging.** `/next/debug` shows the selector output and the last 200 lines of `data/logs/continuity.log` with COPY FOR CLAUDE CODE. Logs hold ids, refs, states and counts, never decision or checkpoint text.
+- **Also fixed:** a project limit of 0 became 3 instead of 1; a parallel scan could start several more repos after a token was rejected (the failing worker now stops the queue at once).
+- **Tests: 1,356 passing** (was 1,175). New: `test_resolver.py`, `test_focus.py` (all nine focus spec rows, deadlines at local midnight across both DST changes), `test_continuity.py`, `test_continuity_routes.py`, `test_report.py` (hostile PR bodies, linking rules, rate limits, duplicate delivery), `test_focus_longtail.py`. Chromium at 390px and 1280px: Next Up strip, challenge and save, debug and pilot pages; no horizontal scroll, no console errors, 44px tap targets on the phone.
+
+### Not done or not verified
+- Not run against the real GitHub accounts or a live Claude Code on the web report yet. First thing to try on the Mac: WORK ON THIS on one Do next row, COPY HANDOFF into Claude Code on the web, then REFRESH REPORTS once the draft PR exists.
+- Delete merged branches refuses repos that failed to read and rows marked as an old copy. It does not refuse capped repos (each branch is re-checked live before deletion), a deliberate change from the plan.
+- Groups and the category badge are still keyed by bare repo name, so same-named repos under two owners share them (summaries, briefs, recaps and planned steps no longer do).
+
+---
+
+## Session 27 (2026-12-08)
 
 - **Portfolio → Export (new tab).** One list of every project with a 2-3 sentence summary, grouped by theme, each project written out once. The header counts projects per GitHub account so you can confirm organization repos are all there, and names anything excluded in Settings.
 - **CHECK FOR UPDATES** does two steps under one progress overlay: a full rescan of GitHub, then a fresh summary for each project that is new or has changed (4 at a time). A project whose last push, description, default branch and archived flag are unchanged is left alone and costs nothing.
@@ -67,7 +89,7 @@ Seven improvements picked from the ideas list (1, 2, 4, 5, 6, 7, 12), built in p
 - **Tests: 867 passing** (was 560). Chromium sweep of 15 screens at 375px and 1280px with realistic and adversarial data: no console or page errors, no payload fired, no horizontal scroll, keyboard reaches every control.
 
 ### Known limitations (not fixed this session)
-- Same-named repos under two owners still share groups, the category badge and the Projects summary (storage keyed by bare repo name, a pre-existing design noted in Session 21). Do next attaches a planned step to one of them.
+- Same-named repos under two owners still share groups, the category badge and the Projects summary (storage keyed by bare repo name, a pre-existing design noted in Session 21). Do next attaches a planned step to one of them. *(Session 28: summaries and planned steps fixed; groups and the badge still shared.)*
 - In Flight's REFRESH flash reports portfolio-wide counts even on a group-filtered page (it does refresh the whole portfolio).
 - Health's archived / fork exemptions need a re-scan after this update; until then low grades carry a "re-scan" hint.
 

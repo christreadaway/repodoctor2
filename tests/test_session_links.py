@@ -80,7 +80,7 @@ class FakeGitHub:
         self.pull_commits = pull_commits or {}
         self.default_commits = list(default_commits)
 
-    def get_branches(self, owner, name):
+    def get_branches(self, owner, name, strict=False):
         return [b if isinstance(b, dict) else {"name": b, "commit": {"sha": f"tip-{b}"}}
                 for b in self.branches]
 
@@ -458,6 +458,8 @@ class TestResumeLinks(unittest.TestCase):
                 "recent_sessions": list(recent), "tracker_actions": [], "planned_steps": []}
 
     def test_primary_session_priority(self):
+        """The button opens the session of the exact work the first prompt
+        names, in the same order: unfinished branch, then open PR."""
         finish = {"kind": "finish", "branch": "claude/f", "topic": "finish me", "base": "main",
                   "session_url": S_OLD}
         merge = {"kind": "merge", "branch": "claude/m", "topic": "merge me", "pr": {"number": 3},
@@ -467,14 +469,28 @@ class TestResumeLinks(unittest.TestCase):
         p = resume.primary_session(self._packet([stale, merge, finish], [recent]))
         self.assertEqual(p, {"session_url": S_OLD, "session_branch": "claude/f", "session_topic": "finish me"})
         self.assertEqual(resume.primary_session(self._packet([stale, merge], [recent]))["session_url"], S_MID)
-        self.assertEqual(resume.primary_session(self._packet([stale], [recent]))["session_url"], S_NEW)
-        self.assertEqual(resume.primary_session(self._packet([stale]))["session_url"], S_PR)
+        # Nothing to finish or merge: the first prompt is generic, so no
+        # session is the "primary" one. Recent and stale sessions are still
+        # offered, as clearly labeled other sessions.
+        packet = self._packet([stale], [recent])
+        self.assertEqual(resume.primary_session(packet)["session_url"], "")
+        others = [o["session_url"] for o in resume.resolver.other_sessions(
+            packet, resume.resolver.primary_action(packet))]
+        self.assertEqual(others, [S_PR, S_NEW])
 
-    def test_primary_session_skips_items_without_a_link(self):
-        finish = {"kind": "finish", "branch": "claude/f", "topic": "t"}  # cached / no link
+    def test_primary_session_never_borrows_another_branch(self):
+        finish = {"kind": "finish", "branch": "claude/f", "topic": "t", "base": "main"}  # no link
         bad = {"kind": "continue", "branch": "claude/b", "topic": "t", "session_url": "javascript:alert(1)"}
         merge = {"kind": "merge", "branch": "claude/m", "topic": "t", "session_url": S_MID}
-        self.assertEqual(resume.primary_session(self._packet([finish, bad, merge]))["session_branch"], "claude/m")
+        packet = self._packet([finish, bad, merge])
+        # The first prompt is about claude/f; claude/m's session must not
+        # be offered as if it were the one to resume.
+        self.assertIn("claude/f", resume.suggest_first_prompt(packet))
+        self.assertEqual(resume.primary_session(packet),
+                         {"session_url": "", "session_branch": "", "session_topic": ""})
+        # The bad URL never appears anywhere; the merge link stays reachable.
+        others = resume.resolver.other_sessions(packet, resume.resolver.primary_action(packet))
+        self.assertEqual([o["session_url"] for o in others], [S_MID])
         self.assertEqual(resume.primary_session(self._packet()),
                          {"session_url": "", "session_branch": "", "session_topic": ""})
 

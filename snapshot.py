@@ -660,6 +660,50 @@ def _do_next_view(value) -> dict:
     }
 
 
+_FOCUS_TYPES = {"decision": "Decision", "review": "Review", "verify": "Verify", "continue": "Continue"}
+_AGENT_LABELS = {"Report received", "Draft PR open", "No recent update", "Sent · start unconfirmed"}
+
+
+def _focus_view(value) -> dict:
+    """Read-only Focus digest: titles, counts, dates and observation times.
+    Never decision, checkpoint or report text (the builder doesn't send it
+    and this keeps only the fields below)."""
+    present = isinstance(value, dict)
+    f = _dict(value)
+
+    def row(x):
+        x = _dict(x)
+        return {"ref": _s(x.get("ref"))[:8], "title": _s(x.get("title"))[:160], "repo": _s(x.get("repo"))[:100],
+                "type": _FOCUS_TYPES.get(_s(x.get("type")), "Continue"), "minutes": _opt_n(x.get("minutes")),
+                "reason": _s(x.get("reason"))[:80]}
+    dates = []
+    for d in _list(f.get("dates"))[:10]:
+        r = row(d)
+        days = _dict(d).get("days")
+        r.update(date=_s(_dict(d).get("date"))[:10],
+                 days=days if isinstance(days, int) and not isinstance(days, bool) and abs(days) < 10000 else None,
+                 at_risk=bool(_dict(d).get("at_risk")))
+        dates.append(r)
+    agent = []
+    for a in _list(f.get("with_agent"))[:10]:
+        r = row(a)
+        status = _s(_dict(a).get("status"))
+        r.update(status=status if status in _AGENT_LABELS else "", observed=central_time(_dict(a).get("observed_at")))
+        agent.append(r)
+    return {
+        "present": present and bool(f),
+        "saved": central_time(f.get("saved_at")),
+        "as_of": central_time(f.get("as_of")),
+        "complete": bool(f.get("complete")),
+        "project_count": _n(f.get("project_count")), "limit": _n(f.get("limit")) or 3,
+        "action_count": _n(f.get("action_count")), "known_minutes": _n(f.get("known_minutes")),
+        "unknown_estimates": _n(f.get("unknown_estimates")),
+        "picks": [row(p) for p in _list(f.get("picks"))[:3]],
+        "dates": dates,
+        "with_agent": agent,
+    }
+
+
 def _shipped_view(s: dict) -> dict:
     titles = [t for t in (_s(x) for x in _list(s.get("titles"))) if t][:RANGE_TITLES]
     return {
@@ -1021,6 +1065,7 @@ def build_view(data: dict, now: datetime.datetime | None = None) -> dict:
         "inflight": _freshness(data.get("inflight_gathered_at"), now),
         "activity": _freshness(data.get("activity_fetched_at"), now),
         "do_next": _do_next_view(data.get("do_next")),
+        "focus": _focus_view(data.get("focus")),
         "left_off": _left_off_view(data.get("left_off"), packet_ids),
         "inflight_list": _inflight_list_view(data.get("inflight_list"), packet_ids, now),
         "review": _review_view(data.get("review")),

@@ -167,7 +167,7 @@
 
 <div class="projects-grid">
     {% for repo in repos %}
-    {% set summary = summaries.get(repo.name) %}
+    {% set summary = summary_for.get(repo.full_name) %}
     <div class="project-card {% if summary %}has-summary{% endif %}">
         <div class="project-card-header">
             <a href="{{ url_for('repo_detail', owner=repo.owner, name=repo.name) }}" class="project-name">{{ repo.name }}</a>
@@ -224,7 +224,7 @@
 </div>
 {% endif %}
 
-<script type="application/json" id="projects-targets">{{ repos|map(attribute='name')|list|tojson }}</script>
+<script type="application/json" id="projects-targets">{{ repos|map(attribute="full_name")|list|tojson }}</script>
 <script>
 (function() {
     var btn = document.getElementById('toggle-manage-groups');

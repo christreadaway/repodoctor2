@@ -88,6 +88,10 @@ STATE_JSON_FILES = {
     "session_recaps": "SESSION_RECAPS_PATH",       # Left off recaps
     "activity_summaries": "ACTIVITY_SUMMARIES_PATH",  # "What we shipped"
     "components": "COMPONENTS_PATH",
+    # Focus tasks and decisions, for the phone's read-only digest. Sealed with
+    # the passphrase like every other note; the digest shows titles, counts
+    # and dates only.
+    "continuity": "CONTINUITY_PATH",
 }
 STATE_PREFS = ("excluded_repos", "ai_model")
 

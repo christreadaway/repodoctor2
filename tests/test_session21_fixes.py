@@ -169,7 +169,7 @@ class TestRoutesKeepGoodOutputOnRefusal(unittest.TestCase):
         with patch.object(sessions, "gather_one_session", return_value=fake), \
              patch.object(sessions, "request_json", self._boom), \
              patch.object(sessions.anthropic, "Anthropic", MagicMock()):
-            tok = sessions.session_token("demo", "claude/x-abc123")
+            tok = sessions.session_token("o/demo", "claude/x-abc123")
             resp = self.client.post(f"/api/yesterday/summarize/{tok}", json={"range": "yesterday"})
         self.assertEqual(resp.status_code, 502)
         stored = models.get_session_recaps()[key]

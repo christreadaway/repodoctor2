@@ -325,13 +325,15 @@ def assemble_projects(
     """One display/export dict per repo, newest-push-first. `trackers` is
     keyed 'owner/name' (models.list_trackers shape); `briefs` and
     `summaries` are keyed by repo name."""
+    import resolver
     projects: list[dict] = []
+    shared = resolver.ambiguous_names(repos)
     for repo in repos:
         owner = repo["owner"]
         name = repo["name"]
-        brief = briefs.get(name)
+        brief = resolver.lookup_by_repo(briefs, repo, shared)
         tracker = trackers.get(f"{owner}/{name}")
-        summary = summaries.get(name)
+        summary = resolver.lookup_by_repo(summaries, repo, shared)
 
         required = repo.get("required_files") or {}
         missing_files = sorted(k for k, v in required.items() if not v)

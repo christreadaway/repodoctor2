@@ -54,7 +54,7 @@ class FakeClient:
         self._compares = compares  # head -> compare dict
         self.compare_calls = 0
 
-    def get_branches(self, owner, name):
+    def get_branches(self, owner, name, strict=False):
         return [{"name": b} for b in self._branches]
 
     def get_pulls(self, owner, name, state="open", **kw):
@@ -154,14 +154,14 @@ class TestGather(unittest.TestCase):
 
     def test_squash_merged_branch_is_complete(self):
         client = FakeClient(["main", "claude/sq"], [], {})
-        client.get_branches = lambda o, n: [{"name": "main"}, {"name": "claude/sq", "commit": {"sha": "h"}}]
+        client.get_branches = lambda o, n, strict=False: [{"name": "main"}, {"name": "claude/sq", "commit": {"sha": "h"}}]
         client.closed_pulls = [dict(_pr(12, "claude/sq"), state="closed", merged_at="2026-10-20T00:00:00Z")]
         items = inflight.gather_repo_inflight(client, _repo(), NOW)
         self.assertEqual(items[0]["kind"], "complete")
         self.assertIn("PR #12", items[0]["text"])
         self.assertEqual(client.compare_calls, 0)
         # New commits pushed after the merge: no longer counts as merged.
-        client.get_branches = lambda o, n: [{"name": "main"}, {"name": "claude/sq", "commit": {"sha": "newer"}}]
+        client.get_branches = lambda o, n, strict=False: [{"name": "main"}, {"name": "claude/sq", "commit": {"sha": "newer"}}]
         client._compares = {"claude/sq": {"ahead_by": 3, "behind_by": 0, "commits": []}}
         self.assertNotEqual(inflight.gather_repo_inflight(client, _repo(), NOW)[0]["kind"], "complete")
 
@@ -188,7 +188,7 @@ class TestGather(unittest.TestCase):
         broken = _repo(name="broken")
         calls = {"n": 0}
 
-        def get_branches(owner, name):
+        def get_branches(owner, name, strict=False):
             calls["n"] += 1
             if name == "broken":
                 raise RuntimeError("boom")
@@ -275,7 +275,9 @@ class TestResumeHelpers(unittest.TestCase):
     def test_first_prompt_then_merge_then_tracker_then_steps_then_default(self):
         base = {"repo": {"name": "demo"}, "inflight": [], "tracker_actions": [], "planned_steps": []}
         merge = {**base, "inflight": [{"kind": "merge", "pr": {"number": 3}, "branch": "b", "topic": "t", "base": "main"}]}
-        self.assertIn("PR #3 is ready to merge", resume.suggest_first_prompt(merge))
+        # An open PR is never called "ready to merge": that needs a review.
+        self.assertIn("PR #3 is open", resume.suggest_first_prompt(merge))
+        self.assertNotIn("ready to merge", resume.suggest_first_prompt(merge))
         tracker = {**base, "tracker_actions": [{"id": "N3", "priority": "P0", "title": "Fix login"}]}
         self.assertIn("N3 (P0): Fix login", resume.suggest_first_prompt(tracker))
         steps = {**base, "planned_steps": ["Ship the thing"]}

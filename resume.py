@@ -29,6 +29,7 @@ import re
 
 import github_client as gh
 import inflight
+import resolver
 import sessions
 from briefing import open_tracker_actions, last_push_ts, format_bytes
 
@@ -118,6 +119,9 @@ def build_packet(client, repo: dict, *, summary: dict | None, brief: dict | None
         "brief": brief or None,
         "blurb": (blurb or {}).get("summary") or "",
         "tracker_actions": open_tracker_actions(tracker)[:8],
+        # Raw rows (with depends_on and the AI prompt) so the first prompt can
+        # tell a blocked or waiting action from a startable one.
+        "tracker_raw_actions": [n for n in ((tracker or {}).get("next_actions") or []) if isinstance(n, dict)],
         "planned_steps": ((summary or {}).get("next_steps") or [])[:6],
         "inflight": [],
         "recent_sessions": [],
@@ -189,66 +193,62 @@ def build_packet(client, repo: dict, *, summary: dict | None, brief: dict | None
         packet["errors"].append(f"Docs unavailable: {e}")
         packet["docs_failed"] = True
 
+    packet["primary_action"] = resolver.primary_action(packet)
     packet.update(primary_session(packet))
+    packet["other_sessions"] = resolver.other_sessions(packet, packet["primary_action"])
     packet["first_prompt"] = suggest_first_prompt(packet)
     return packet
 
 
 def primary_session(packet: dict) -> dict:
-    """The one Claude Code session to offer at the top of the packet.
-
-    Same priority as suggest_first_prompt, so the OPEN SESSION button and the
-    first prompt point at the same work whenever that work has a link:
-    unfinished branches (finish / needs PR) first, then PRs ready to merge,
-    then the newest recent session, then any other open branch (stale,
-    unknown, merged). Returns session_url / session_branch / session_topic,
-    all "" when nothing in the packet carries a link."""
-    inflight_items = packet.get("inflight") or []
-    candidates = (
-        [i for i in inflight_items if i.get("kind") in ("finish", "continue")]
-        + [i for i in inflight_items if i.get("kind") == "merge"]
-        + list(packet.get("recent_sessions") or [])
-        + [i for i in inflight_items if i.get("kind") not in ("finish", "continue", "merge")]
-    )
-    for c in candidates:
-        url = sessions.safe_session_url(c.get("session_url"))
-        if url:
-            return {"session_url": url, "session_branch": c.get("branch", ""),
-                    "session_topic": c.get("topic", "")}
-    return {"session_url": "", "session_branch": "", "session_topic": ""}
+    """The Claude Code session to offer at the top of the packet: ONLY the
+    session that made the exact work primary_action picked. When that work
+    has no link, nothing is offered. An unrelated branch's session used to
+    be offered instead, so OPEN SESSION and the first prompt pointed at two
+    different pieces of work. Other linked sessions are listed separately
+    (packet["other_sessions"]). Returns session_url / session_branch /
+    session_topic, all "" when the picked work has no link."""
+    action = resolver.primary_action(packet)
+    url = action.get("session_url") or ""
+    if not url:
+        return {"session_url": "", "session_branch": "", "session_topic": ""}
+    return {"session_url": url, "session_branch": action.get("branch", ""),
+            "session_topic": action.get("topic", "")}
 
 
 def suggest_first_prompt(packet: dict) -> str:
-    """A concrete opening line for Claude Code, picked from the most pressing
-    fact in the packet. Deterministic so it is predictable."""
+    """A concrete opening line for Claude Code, rendered from the same
+    structured action as the OPEN SESSION button. Deterministic. A blocked
+    tracker action asks for the decision; it never says "start"."""
     name = packet["repo"]["name"]
-    for i in packet.get("inflight", []):
-        if i["kind"] in ("finish", "continue"):
-            # A draft PR already exists: finishing means marking it ready.
-            close = (f"then mark PR #{i['pr']['number']} ready for review"
-                     if i.get("pr") else "and open a PR")
-            url = sessions.safe_session_url(i.get("session_url"))
-            # Names the session that started the branch, so the owner can
-            # reopen it instead of starting fresh (and Claude knows its origin).
-            origin = f" The branch came from Claude Code session {url}." if url else ""
-            return (f"Pick up the `{i['branch']}` branch in {name} ({i['topic']}). "
-                    f"Read PROJECT_STATUS.md and the latest SESSION_NOTES.md entry, "
-                    f"check the diff against {i['base']}, finish the work, {close}.{origin}")
-    merges = [i for i in packet.get("inflight", []) if i["kind"] == "merge"]
-    if merges:
-        prs = ", ".join(f"PR #{i['pr']['number']}" for i in merges if i.get("pr"))
-        return (f"In {name}, {prs} {'is' if len(merges) == 1 else 'are'} ready to merge. "
-                f"I'll merge on GitHub myself. Then start the next item from "
-                f"PROJECT_STATUS.md's next steps and tell me what you chose.")
-    for a in packet.get("tracker_actions", []):
-        if a.get("priority") in ("P0", "P1"):
-            return (f"In {name}, start tracker action {a['id']} ({a['priority']}): {a['title']}. "
-                    f"Read PROJECT_STATUS.md and the latest SESSION_NOTES.md entry first.")
-    if packet.get("planned_steps"):
-        return (f"In {name}, read PROJECT_STATUS.md and the latest SESSION_NOTES.md entry, "
-                f"then start this next step: {packet['planned_steps'][0]}")
-    return (f"In {name}, read PROJECT_STATUS.md and the latest SESSION_NOTES.md entry, "
-            f"summarize where we are in five sentences, and propose the next three steps.")
+    a = resolver.primary_action(packet)
+    t = a["type"]
+    orient = "Read PROJECT_STATUS.md and the latest SESSION_NOTES.md entry"
+    if t in ("finish", "open_pr"):
+        close = (f"then mark PR #{a['pr_number']} ready for review"
+                 if a.get("pr_number") else "and open a PR")
+        origin = f" The branch came from Claude Code session {a['session_url']}." if a.get("session_url") else ""
+        return (f"Pick up the `{a['branch']}` branch in {name} ({a['topic']}). "
+                f"{orient}, check the diff against {a['base']}, finish the work, {close}.{origin}")
+    if t == "merge":
+        nums = [n for n in a.get("pr_numbers") or [a.get("pr_number")] if n is not None]
+        prs = ", ".join(f"PR #{n}" for n in nums)
+        return (f"In {name}, {prs} {'is' if len(nums) == 1 else 'are'} open. Review the diff, "
+                f"run the tests and tell me in plain English what it changes and anything risky. "
+                f"I'll merge on GitHub myself. Don't start new work.")
+    if t in ("decide", "verify", "start"):
+        action = next((x for x in packet.get("tracker_actions") or []
+                       if x.get("id") == a.get("action_id")), {"id": a.get("action_id"), "title": a.get("topic")})
+        raw = next((x for x in packet.get("tracker_raw_actions") or []
+                    if isinstance(x, dict) and x.get("id") == a.get("action_id")), {})
+        if t == "start":
+            return (f"In {name}, start tracker action {action.get('id')} ({action.get('priority')}): "
+                    f"{action.get('title')}. {orient} first.")
+        return resolver.action_prompt(name, {**raw, **action}, None)[1]
+    if t == "plan":
+        return (f"In {name}, {orient}, then start this next step: {a['topic']}")
+    return (f"In {name}, {orient}, summarize where we are in five sentences, "
+            f"and propose the next three steps.")
 
 
 def compose_markdown(packet: dict, owner_login: str = "") -> str:

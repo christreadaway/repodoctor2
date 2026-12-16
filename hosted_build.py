@@ -105,7 +105,7 @@ def collect_log(models_mod, build: Build, header: list[str]) -> str:
     if build.counts:
         parts.append("Counts: " + ", ".join(f"{c['label']}={c['n']}" for c in build.counts))
     for name in ("app.log", "hosted.log", "snapshot.log", "inflight.log", "sessions.log",
-                 "activity.log", "nextup.log", "health.log", "resume.log"):
+                 "activity.log", "nextup.log", "health.log", "resume.log", "continuity.log"):
         text = _read(os.path.join(logs_dir, name), tail_chars=150_000)
         if text.strip():
             parts.append(f"\n===== {name} =====\n{text.rstrip()}")

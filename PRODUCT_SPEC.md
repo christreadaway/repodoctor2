@@ -402,6 +402,26 @@ Every project at a glance, grouped by theme, built for context switching.
 
 P2/P3 tracker actions are counted, not listed (except `awaiting_deploy`, which is always CONFIRM LIVE). Archived repos are left out entirely. When the last In Flight read couldn't reach some repos, a warning names them and the empty state never claims everything is merged. Each row: tier chip, repo (links to its Resume packet), title, one-line reason, links (PR / branch, OPEN SESSION when the Claude Code session is known, Tracker), and COPY PROMPT (the tracker's own prompt when it has one, otherwise a generated opening line for a fresh Claude Code session). Group filter, tier chips that jump to each section, a Monday banner pointing to the Weekly review, COPY FOR CLAUDE / DOWNLOAD .MD. Views and exports log to `data/logs/nextup.log`.
 
+### 4.7k′ Focus strip (top of Next Up → Do next) — Session 28
+
+**Files:** `continuity.py` (task store), `focus.py` (selector), `report.py` (agent reports), `pilot.py`, `resolver.py`, `app.py` (`/focus/*`, `/next/debug`, `/next/pilot`), `templates/_focus_strip.html`. Specs: `RepoDoctor2-focus-spec.md`, `RepoDoctor2-continuity-plan.md`, build plan `RepoDoctor2-build-plan.md`.
+
+**Job:** answer "what deserves my time?" for the time you have, help you return to a task without re-deciding anything, and question a new project only when it would push you past your limit.
+
+**Tasks.** Created from a Do next row (WORK ON THIS), the new-task form, or a new start. Each has a reference `RD-XXXX` (Crockford base32), a revision, a project (repo key `id:<github id>` or `full:<owner>/<name>`, or an idea), an action type (decision 5 min, review 15, verify 20, continue unknown by default), acceptance criteria, deadline with lead days, checkpoint (text, time, machine) and append-only decisions (a decision may supersede an earlier one). States: open, parked, waiting_other, with_agent, done, cancelled.
+
+**Workload and picks.** The workload counts distinct projects with an action for you (open, or waiting on someone whose follow-up date has arrived); work with Claude, parked work and the inventory below don't count. Default limit 3, 1 to 6. Known minutes are summed and unknown estimates counted separately. Picks: at most three, one per project, only tasks whose estimate fits the 5 / 20 / 60 minute budget (unknown never fits), ranked deadline at risk, then an answer that releases waiting work, then a review or check, then pinned or paused, ties by waiting time. Day boundaries are America/Chicago.
+
+**The challenge.** Only `POST /focus/start` can show it, and only when: the project is new, the count would pass the limit, advice is on and not paused, GitHub evidence is complete (In Flight read under 2 days old, no failed repo), the start isn't urgent, and the same intent (login + normalized name + local day) hasn't been answered. Choices in order: save the idea and open a fitting task; park a project with a checkpoint and start (atomic swap); save the idea; start anyway. Every suppressed case logs its reason.
+
+**Safety.** Every change POSTs the task's revision; a stale one is refused and recorded in `conflicts` (shown on the strip), and nothing it would have changed is saved. Park and swap can be undone until either task changes. A GET never writes `continuity.json`.
+
+**Reports.** COPY HANDOFF copies the assignment (ref, goal, plan, acceptance criteria, current decisions, the report block, the stop condition) for Claude Code on the web. `POST /focus/refresh` (button, plus a poll at most once a minute while visible) reads linked PRs: a PR links only when the ref is in its body, same repo, not a fork, expected branch, unclaimed; otherwise "Link this PR?". The report block is parsed as data (bidi and controls stripped, fields capped at 500, escaped). Tests on an older commit read "Previous revision passed"; CI comes from GitHub (status + check runs) labeled verified. Deliveries are idempotent on task, PR and report hash. A "Decision needed" report makes the task an owner decision until you answer. Handed-off work reads Sent · start unconfirmed / Draft PR open / Report received / No recent update (24 h); nothing is ever relaunched, merged or posted to GitHub.
+
+**Elsewhere.** Resume shows the repo's open Focus tasks as compact cards (selected first with `?task=`). The phone snapshot has a read-only Focus screen (titles, counts, dates, agent status, observation times; no decision, checkpoint or report text). Weekly review shows a Friday pilot panel; `/next/pilot` any day. Settings on the strip: limit, advice on/off, pause 1 day or 1 week, land on Next Up when the app is opened fresh.
+
+**Storage and logs.** `~/.repodoctor/continuity.json` (tasks, settings, ideas, intents, undo, conflicts, deliveries; synced encrypted to the hosted build), `data/continuity_evidence.json` (refresh reads, regenerable), `data/logs/continuity.log` (every change, refusal, selector run and refresh; ids, refs, states, counts) and `data/logs/pilot.log` (timings and outcome codes). `/next/debug` shows the selector output and the last 200 log lines with COPY FOR CLAUDE CODE.
+
 ### 4.7l Weekly review (Next Up → "Weekly review")
 
 **Files:** `nextup.py` (`build_review`, `gone_quiet`, `compose_review_markdown`), `app.py` (`/review`, `/review/export.md`), `templates/review.html`
@@ -633,6 +653,15 @@ Flask Application (app.py)
 | GET | `/inflight` | Active | In Flight — every unmerged branch / open PR across repos (`?kind=`, `?group=`) |
 | GET | `/next` | Active | Do next — one ranked list across repos (`?group=`); the Next Up landing page |
 | GET | `/next/export.md` | Active | Do next as Markdown |
+| POST | `/focus/task` | Active | Create a Focus task (Do next row or form); an existing task for the same branch or action is selected instead |
+| POST | `/focus/task/<id>/<action>` | Active | select, decide, checkpoint, defer, ack, verify, cancel, park, restore, handoff, take-back, edit, link (each carries `rev`) |
+| POST | `/focus/start` | Active | Start a project; the only place the challenge can appear (`choice` = open / swap / save / anyway) |
+| POST | `/focus/idea` | Active | Save or remove an idea without starting anything |
+| POST | `/focus/undo` | Active | Undo the last park or swap if neither task changed since |
+| POST | `/focus/settings` | Active | Limit, advice, pause, budget, landing page |
+| POST | `/focus/refresh` | Active | Read linked PRs and agent reports (`js=1` for JSON; polls are limited to one a minute, `force=1` for the button) |
+| GET | `/next/debug` | Active | Focus selector output + last 200 continuity.log lines, COPY FOR CLAUDE CODE |
+| GET | `/next/pilot` | Active | Focus pilot numbers for the last 7 days |
 | GET | `/review` | Active | Weekly review — shipped / waiting / gone quiet / next up (`?group=`) |
 | GET | `/review/export.md` | Active | Weekly review as Markdown |
 | POST | `/snapshot/setup` | Active | Phone snapshot: verify the Netlify token, keep or create the site (blank fields keep the saved token / passphrase), save encrypted, publish, then delete a replaced site |
@@ -756,6 +785,7 @@ Coverage areas:
 | Tests (223 total via `pytest`, incl. Session 17 regression suite) | Passing |
 | Netlify deployment (Node.js) | Hosted site decommissioned 2026-07-23; code retained in `netlify/` for reference only (not used by the phone snapshot). Local Flask is the supported way to run. |
 | Phone snapshot (encrypted, read-only, on Netlify) | Working (Session 25) |
+| Focus strip, challenge, continuity tasks, reports from draft PRs, pilot panel | Working (Session 28); not yet tried against a live Claude report |
 | AI project summaries via Claude Haiku | Working |
 | AI branch analysis | Built, inactive |
 | Archive management | Built, inactive |
