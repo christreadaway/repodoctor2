@@ -360,15 +360,46 @@ NOT_CONNECTED_REMEDY = (
 )
 
 
-def _find_repo_by_name(name: str) -> dict | None:
-    """Find a repo in the most recent scan by name alone (repo names are
-    unique within the scanned account)."""
+def _find_repo_by_name(name: str, owner: str = "") -> dict | None:
+    """Find a repo in the latest scan. `name` may be "owner/name" (preferred)
+    or a bare name. A bare name that two owners share (a personal repo and an
+    org repo both called "demo") is refused rather than guessed: picking the
+    first match made two screens act on different projects."""
     if not _scan_results:
         return None
-    for r in _scan_results.get("repos", []):
+    repos = _scan_results.get("repos", [])
+    if "/" in name and not owner:
+        owner, _, name = name.partition("/")
+    if owner:
+        return resolver.find_repo(repos, full_name=f"{owner}/{name}")
+    if name in resolver.ambiguous_names(repos):
+        logger.warning("Refused bare-name lookup for %r: more than one owner has a repo with that name", name)
+        return None
+    for r in repos:
         if r["name"] == name:
             return r
     return None
+
+
+def _repo_name_scanned(name: str) -> bool:
+    """Portfolio tags are labels on a bare name (they apply to every owner's
+    repo of that name), so they only need the name to exist in the scan."""
+    return bool(_scan_results) and any(r.get("name") == name for r in _scan_results.get("repos", []))
+
+
+def _shared_names() -> set[str]:
+    return resolver.ambiguous_names(_scan_results.get("repos", []) if _scan_results else [])
+
+
+def _store_key(repo: dict) -> str:
+    """Key for per-project stores (summaries, briefs): the bare name as
+    before, or owner/name when another owner has a repo with that name."""
+    return repo.get("full_name") or f"{repo['owner']}/{repo['name']}" \
+        if repo["name"] in _shared_names() else repo["name"]
+
+
+def _lookup(store: dict, repo: dict):
+    return resolver.lookup_by_repo(store, repo, _shared_names())
 
 
 def _get_github_client() -> gh.GitHubClient | None:
@@ -1127,12 +1158,16 @@ def projects():
     assigned = {name for member_list in groups.values() for name in member_list}
     unassigned_repos = [r for r in all_repos if r["name"] not in assigned]
 
+    shared = resolver.ambiguous_names(all_repos)
+    summary_for = {r["full_name"]: resolver.lookup_by_repo(summaries, r, shared)
+                   for r in all_repos if r.get("full_name")}
     return render_template(
         "projects.html",
         repos=repos,
         all_repos=all_repos,
         unassigned_repos=unassigned_repos,
         summaries=summaries,
+        summary_for=summary_for,
         scan_results=_scan_results,
         groups=groups,
         active_group=active_group,
@@ -1259,7 +1294,7 @@ def _generate_summary_for_repo(client, creds: dict, repo: dict) -> dict:
             "how_finished": "Unknown — no spec files found.",
             "next_steps": ["Add PRODUCT_SPEC.md with project description", "Add SESSION_NOTES.md with session tracking"],
         }
-        models.save_project_summary(name, summary)
+        models.save_project_summary(_store_key(repo), summary)
         models.log_summary_event("generate_skipped", repo=name, reason="no docs or description")
         return summary
 
@@ -1286,7 +1321,7 @@ def _generate_summary_for_repo(client, creds: dict, repo: dict) -> dict:
     # Ensure next_steps is capped at 5
     if "next_steps" in summary and len(summary["next_steps"]) > 5:
         summary["next_steps"] = summary["next_steps"][:5]
-    models.save_project_summary(name, summary)
+    models.save_project_summary(_store_key(repo), summary)
 
     in_tok = usage["input_tokens"]
     out_tok = usage["output_tokens"]
@@ -1300,7 +1335,7 @@ def _generate_summary_for_repo(client, creds: dict, repo: dict) -> dict:
     return summary
 
 
-@app.route("/api/projects/summary/<name>", methods=["POST"])
+@app.route("/api/projects/summary/<path:name>", methods=["POST"])
 @_require_auth_api
 def generate_project_summary_one(name):
     """Generate the summary for ONE repo. The Projects page drives this
@@ -1312,7 +1347,9 @@ def generate_project_summary_one(name):
         return jsonify({"error": NOT_CONNECTED_REMEDY}), 401
     repo = _find_repo_by_name(name)
     if not repo:
-        return jsonify({"error": f"Repo '{name}' not in the latest scan. Run a scan first."}), 404
+        return jsonify({"error": f"Repo '{name}' not in the latest scan, or more than one owner has a repo "
+                                 f"with that name. Run a scan, then reload the page."}), 404
+    name = repo["name"]
 
     try:
         _generate_summary_for_repo(client, creds, repo)
@@ -2025,8 +2062,8 @@ def briefing_view():
 
     # Target lists for the client-side generation queue: one POST per repo
     # so progress is visible and one failure never kills the batch.
-    targets_all = [p["name"] for p in projects]
-    targets_needs = [p["name"] for p in projects if not p["brief"] or p["stale"]]
+    targets_all = [f"{p['owner']}/{p['name']}" for p in projects]
+    targets_needs = [f"{p['owner']}/{p['name']}" for p in projects if not p["brief"] or p["stale"]]
 
     return render_template(
         "briefing.html",
@@ -2067,7 +2104,7 @@ def briefing_export():
     )
 
 
-@app.route("/api/briefing/generate/<name>", methods=["POST"])
+@app.route("/api/briefing/generate/<path:name>", methods=["POST"])
 @_require_auth_api
 def briefing_generate_one(name):
     """Generate the chat brief for ONE repo. The Briefing page drives this
@@ -2079,10 +2116,12 @@ def briefing_generate_one(name):
         return jsonify({"error": NOT_CONNECTED_REMEDY}), 401
     repo = _find_repo_by_name(name)
     if not repo:
-        return jsonify({"error": f"Repo '{name}' not in the latest scan. Run a scan first."}), 404
+        return jsonify({"error": f"Repo '{name}' not in the latest scan, or more than one owner has a repo "
+                                 f"with that name. Run a scan, then reload the page."}), 404
+    name = repo["name"]
 
     force = bool((request.json or {}).get("force")) if request.is_json else False
-    existing = models.get_briefs().get(name)
+    existing = _lookup(models.get_briefs(), repo)
     if existing and not force and not briefing.is_brief_stale(existing, repo):
         return jsonify({"ok": True, "repo": name, "skipped": "fresh"})
 
@@ -2112,7 +2151,7 @@ def briefing_generate_one(name):
         out_tok = usage.get("output_tokens", 0)
         _session_cost.add(in_tok, out_tok,
                           ai.estimate_cost(in_tok, out_tok, model=model))
-    models.save_brief(name, brief)
+    models.save_brief(_store_key(repo), brief)
     models.log_briefing_event(
         "generate_done", repo=name, stage=brief.get("stage"), force=force,
         input_tokens=usage.get("input_tokens", 0),
@@ -2174,7 +2213,7 @@ def yesterday_view():
     session_list = sessions.gather_sessions(client, scoped_repos, window,
                                             scanned_at=_scan_results.get("scanned_at"),
                                             failures=failed_repos)
-    sessions.attach_recaps(session_list, models.get_session_recaps())
+    sessions.attach_recaps(session_list, models.get_session_recaps(), _shared_names())
     counts = sessions.summarize_counts(session_list)
     markdown = sessions.compose_markdown(
         session_list, session.get("github_user", ""), window.label)
@@ -2215,7 +2254,7 @@ def _next_up_items(active_group: str = "", groups: dict | None = None) -> list[d
         repos = _filter_by_group(repos, active_group, groups or {})
     items = []
     for repo in repos:
-        s = summaries.get(repo["name"]) or {}
+        s = _lookup(summaries, repo) or {}
         steps = s.get("next_steps") or []
         if not steps:
             continue
@@ -2247,7 +2286,7 @@ def yesterday_export():
     scoped = _filter_by_group(_yesterday_repos(), active_group, groups)
     session_list = sessions.gather_sessions(client, scoped, window,
                                             scanned_at=_scan_results.get("scanned_at"))
-    sessions.attach_recaps(session_list, models.get_session_recaps())
+    sessions.attach_recaps(session_list, models.get_session_recaps(), _shared_names())
     markdown = sessions.compose_markdown(
         session_list, session.get("github_user", ""), window.label)
     safe_key = window.key.replace(":", "-")
@@ -2273,10 +2312,14 @@ def yesterday_summarize_one(token):
     decoded = sessions.decode_token(token)
     if not decoded:
         return jsonify({"error": "Unrecognized session id — reload the page."}), 400
-    repo_name, branch = decoded
-    repo = _find_repo_by_name(repo_name)
+    repo_full, branch = decoded
+    if "/" not in repo_full:
+        # A token from before tokens carried the owner (an old open tab).
+        return jsonify({"error": "Unrecognized session id — reload the page."}), 400
+    repo = _find_repo_by_name(repo_full)
     if not repo:
-        return jsonify({"error": f"Repo '{repo_name}' not in the latest scan. Run a scan first."}), 404
+        return jsonify({"error": f"Repo '{repo_full}' not in the latest scan. Run a scan first."}), 404
+    repo_name = repo["name"]
 
     body = (request.json or {}) if request.is_json else {}
     window = sessions.resolve_window(body)
@@ -2311,6 +2354,7 @@ def yesterday_summarize_one(token):
         out_tok = usage.get("output_tokens", 0)
         _session_cost.add(in_tok, out_tok, ai.estimate_cost(in_tok, out_tok, model=model))
     recap["_source_sha"] = session_obj.get("last_sha", "")
+    recap["_fingerprint"] = resolver.recap_fingerprint(session_obj)
     recap["_window_key"] = window.key
     models.save_session_recap(session_obj["recap_key"], recap)
     models.log_sessions_event(
@@ -2344,7 +2388,7 @@ def _do_next_data(scan: dict | None, active_group: str, groups: dict):
     cached = models.get_inflight()
     items = (cached or {}).get("items") or []
     result = nextup.build_do_next(items, models.list_trackers(),
-                                  models.get_project_summaries(), scoped)
+                                  models.get_project_summaries(), scoped, all_repos=all_repos)
     return cached, items, scoped, all_repos, result
 
 
@@ -2576,7 +2620,7 @@ def _hosted_views(client, scan: dict, owner_login: str) -> dict:
     try:
         session_list = sessions.gather_sessions(client, all_repos, window,
                                                 scanned_at=scan.get("scanned_at"), failures=failed_sessions)
-        sessions.attach_recaps(session_list, models.get_session_recaps())
+        sessions.attach_recaps(session_list, models.get_session_recaps(), _shared_names())
         out["left_off"] = {"label": window.label, "sessions": session_list, "failed": failed_sessions}
         out["counts"].update(sessions=len(session_list), sessions_failed=len(failed_sessions))
     except gh.GitHubAuthError:
@@ -2604,7 +2648,7 @@ def _hosted_views(client, scan: dict, owner_login: str) -> dict:
         owner, name = repo["owner"], repo["name"]
         full = f"{owner}/{name}"
         packet = resume.build_packet(
-            client, repo, summary=summaries.get(name), brief=briefs.get(name),
+            client, repo, summary=_lookup(summaries, repo), brief=_lookup(briefs, repo),
             blurb=blurbs.get(full), tracker=models.get_tracker(owner, name),
             groups=groups, categories=categories, history=history,
             inflight_items=items_by.get(full, []) if cached else None,
@@ -4075,15 +4119,34 @@ def _refresh_inflight(client) -> dict:
     data = inflight.gather_inflight(client, _yesterday_repos(),
                                     scan_fresh=(_scan_age_days() or 0) < 1)
     with _INFLIGHT_LOCK:
+        kept = _keep_rows_of_failed_repos(data, models.get_inflight())
         models.save_inflight(data)
     counts = inflight.summarize_counts(data["items"])
     models.log_inflight_event(
         "refresh", items=counts["total"], repos=counts["repos"],
         session_links=counts.get("session_links", 0),
         repos_checked=data["repos_checked"], repos_skipped=data["repos_skipped"],
-        failed=data["failed_repos"], elapsed_ms=int((time.monotonic() - t0) * 1000),
+        failed=data["failed_repos"], kept_stale_rows=kept,
+        capped=data.get("capped_repos", []), elapsed_ms=int((time.monotonic() - t0) * 1000),
     )
     return data
+
+
+def _keep_rows_of_failed_repos(data: dict, previous: dict | None) -> int:
+    """A repo GitHub couldn't read keeps its rows from the last good read,
+    each marked stale_since (when that read happened). Replacing the cache
+    whole made a failed repo's branches vanish, which reads as "all merged".
+    Returns how many rows were kept. Mutates data["items"] in place."""
+    failed = set(data.get("failed_repos") or [])
+    if not failed or not previous:
+        return 0
+    since = previous.get("gathered_at") or ""
+    kept = []
+    for i in previous.get("items") or []:
+        if f"{i.get('owner')}/{i.get('repo')}" in failed:
+            kept.append({**i, "stale_since": i.get("stale_since") or since})
+    data["items"] = list(data.get("items") or []) + kept
+    return len(kept)
 
 
 @app.route("/inflight/export.md")
@@ -4143,11 +4206,19 @@ def inflight_delete_merged():
         return back
 
     deleted, refused = [], []
+    unread = set(cached.get("failed_repos") or [])
+    stale_rows = {(i.get("owner"), i.get("repo"), i.get("branch"))
+                  for i in cached.get("items") or [] if i.get("stale_since")}
     for owner, name, branch in targets:
         label = f"{name}:{branch}"
         repo = repos.get((owner, name))
         if not repo:
             refused.append(f"{label} (repo not in the scan)")
+            continue
+        if f"{owner}/{name}" in unread or (owner, name, branch) in stale_rows:
+            # The last read of this repo failed: what's on screen is an old
+            # copy, so nothing here is cleaned up until a read succeeds.
+            refused.append(f"{label} (GitHub couldn't be read for this repo on the last refresh)")
             continue
         default = repo.get("default_branch") or "main"
         if branch == default:
@@ -4158,7 +4229,9 @@ def inflight_delete_merged():
             if not comp or comp.get("ahead_by") != 0:
                 refused.append(f"{label} (has commits not on {default})")
                 continue
-            open_prs = client.get_pulls(owner, name, state="open")
+            # Strict: a failed read must refuse the delete. The lenient read
+            # returned [] on a 503, which read as "no open PR, safe to delete".
+            open_prs = client.get_pulls(owner, name, state="open", strict=True)
             if any((p.get("head") or {}).get("ref") == branch for p in open_prs):
                 refused.append(f"{label} (has an open PR)")
                 continue
@@ -4240,8 +4313,8 @@ def _build_resume_packet(owner: str, name: str):
     t0 = time.monotonic()
     packet = resume.build_packet(
         client, repo,
-        summary=models.get_project_summaries().get(name),
-        brief=models.get_briefs().get(name),
+        summary=_lookup(models.get_project_summaries(), repo),
+        brief=_lookup(models.get_briefs(), repo),
         blurb=models.get_selector_blurbs().get(f"{owner}/{name}"),
         tracker=models.get_tracker(owner, name),
         groups=models.get_groups(),
@@ -4479,7 +4552,7 @@ def portfolio_tag_repo():
     repo = (data.get("repo") or "").strip()
     tag = portfolio.clean_tag(data.get("tag") or "")
     add = bool(data.get("add", True))
-    if not repo or not _find_repo_by_name(repo):
+    if not repo or not _repo_name_scanned(repo):
         return jsonify({"error": f"Repo '{repo}' isn't in the latest scan."}), 404
     if not tag:
         return jsonify({"error": f"Tag names are 1-{portfolio.MAX_TAG_LEN} characters, no < or >."}), 400
@@ -4595,7 +4668,7 @@ def portfolio_apply_suggestions():
     picked = []
     for raw in request.form.getlist("pick"):
         repo, sep, tag = raw.partition("::")
-        if sep and (repo, tag) in allowed and _find_repo_by_name(repo):
+        if sep and (repo, tag) in allowed and _repo_name_scanned(repo):
             picked.append((repo, tag))
     for repo, tag in picked:
         if tag in models.CATEGORY_GROUPS:

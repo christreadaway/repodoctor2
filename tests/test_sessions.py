@@ -443,12 +443,24 @@ class TestYesterdayRoutes(unittest.TestCase):
         resp = self.client.post("/api/yesterday/summarize/!!!bad!!!", json={})
         self.assertEqual(resp.status_code, 400)
 
+    def test_summarize_legacy_bare_name_token_asks_for_reload(self):
+        """A token minted before tokens carried the owner (an open tab from
+        an older run) can't say which owner it meant: ask for a reload."""
+        self._login()
+        self.app_module._scan_results = {"repos": [_repo()]}
+        self.app_module._github_client = MagicMock()
+        self.app_module._credentials = {"anthropic_key": "k"}
+        tok = sessions.session_token("demo", "claude/x-abc123")
+        resp = self.client.post(f"/api/yesterday/summarize/{tok}", json={})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("reload", resp.get_json()["error"])
+
     def test_summarize_unknown_repo_404(self):
         self._login()
         self.app_module._scan_results = {"repos": [_repo()]}
         self.app_module._github_client = MagicMock()
         self.app_module._credentials = {"anthropic_key": "k"}
-        tok = sessions.session_token("ghost", "claude/x-abc123")
+        tok = sessions.session_token("chris/ghost", "claude/x-abc123")
         resp = self.client.post(f"/api/yesterday/summarize/{tok}", json={})
         self.assertEqual(resp.status_code, 404)
 
@@ -469,7 +481,7 @@ class TestYesterdayRoutes(unittest.TestCase):
                               return_value={"headline": "Built foo", "what_you_did": "x",
                                             "how_you_directed_claude": "y", "whats_next": "z",
                                             "_usage": {"input_tokens": 5, "output_tokens": 3}}):
-                tok = sessions.session_token("demo", "claude/foo-abc123")
+                tok = sessions.session_token("chris/demo", "claude/foo-abc123")
                 resp = self.client.post(f"/api/yesterday/summarize/{tok}", json={"range": "yesterday"})
             self.assertEqual(resp.status_code, 200)
             self.assertTrue(resp.get_json()["ok"])

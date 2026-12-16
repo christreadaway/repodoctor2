@@ -88,11 +88,13 @@ def assemble_members(repos: list[dict], briefs: dict, summaries: dict,
                      trackers: dict) -> list[dict]:
     """One display dict per member repo, newest-push-first — the same
     cached sources the Briefing screen uses, so no GitHub calls."""
+    import resolver
     members: list[dict] = []
+    shared = resolver.ambiguous_names(repos)
     for repo in repos:
         name = repo["name"]
-        brief = briefs.get(name)
-        summary = summaries.get(name) or {}
+        brief = resolver.lookup_by_repo(briefs, repo, shared)
+        summary = resolver.lookup_by_repo(summaries, repo, shared) or {}
         tracker = trackers.get(f"{repo['owner']}/{name}")
         open_actions = open_tracker_actions(tracker)
         one_liner = (

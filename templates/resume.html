@@ -44,6 +44,19 @@
     <div class="session-section-label session-label-next">Suggested first prompt for Claude Code</div>
     <pre class="resume-prompt-text" id="resume-first-prompt">{{ packet.first_prompt }}</pre>
     <button type="button" class="btn btn-sm btn-outline" id="copy-prompt-btn">COPY PROMPT</button>
+    {% if not packet.session_url and packet.primary_action and packet.primary_action.branch %}
+    <p class="resume-no-session">No Claude Code session link on <span class="session-branch">{{ packet.primary_action.branch }}</span>. Start a fresh session with the prompt above.</p>
+    {% endif %}
+    {% if packet.other_sessions %}
+    <details class="resume-other-sessions">
+        <summary>Other sessions in this repo ({{ packet.other_sessions|length }})</summary>
+        <ul>
+        {% for o in packet.other_sessions %}
+            <li>{{ open_session(o.session_url) }} <span class="session-branch">{{ o.branch }}</span>{% if o.topic %} · {{ o.topic }}{% endif %}</li>
+        {% endfor %}
+        </ul>
+    </details>
+    {% endif %}
 </div>
 
 <div class="resume-grid">
