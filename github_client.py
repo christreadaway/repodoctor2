@@ -242,18 +242,26 @@ class GitHubClient:
 
     def get_pulls(self, owner: str, repo: str, state: str = "open",
                   sort: str | None = None, direction: str | None = None,
-                  max_pages: int | None = None) -> list[dict]:
+                  max_pages: int | None = None, strict: bool = False) -> list[dict]:
         """Fetch pull requests for a repo (paginated).
 
         `sort`/`direction` map to GitHub's list-PRs params (e.g.
         sort='updated', direction='desc') so callers wanting the most
         recently touched PRs first don't have to page through everything.
+        strict=True raises GitHubFetchError on a failed page instead of
+        returning a partial list that reads as "no open PRs".
         """
         params: dict = {"state": state}
         if sort:
             params["sort"] = sort
         if direction:
             params["direction"] = direction
+        if strict:
+            items, _truncated = self._get_paginated_strict(
+                f"{GITHUB_API}/repos/{owner}/{repo}/pulls",
+                f"pulls {owner}/{repo}", params=params,
+                max_pages=max_pages if max_pages is not None else 50)
+            return items
         return self._get_paginated(
             f"{GITHUB_API}/repos/{owner}/{repo}/pulls",
             f"get_pulls {owner}/{repo}", params=params, max_pages=max_pages,
@@ -916,6 +924,7 @@ def scan_repo_lite(client: GitHubClient, repo: dict) -> dict:
             docs_updated = all_fresh
 
     return {
+        "id": repo.get("id") if isinstance(repo.get("id"), int) else None,
         "owner": owner,
         "name": name,
         "full_name": repo["full_name"],
@@ -1011,6 +1020,7 @@ def scan_repo(client: GitHubClient, repo: dict) -> dict:
     has_claude_md = client.check_claude_md(owner, name)
 
     return {
+        "id": repo.get("id") if isinstance(repo.get("id"), int) else None,
         "owner": owner,
         "name": name,
         "full_name": repo["full_name"],

@@ -34,6 +34,7 @@ from __future__ import annotations
 import datetime
 import logging
 
+import resolver
 from briefing import _parse_ts, open_tracker_actions
 from sessions import safe_session_url, strip_bidi
 
@@ -111,11 +112,14 @@ def _prompt_for_inflight(tier: str, i: dict) -> str:
             f"delete it. Don't change anything until I decide.")
 
 
-def _prompt_for_action(repo: str, a: dict, raw_prompt: str) -> str:
-    if isinstance(raw_prompt, str) and len(raw_prompt.strip()) >= 20:
-        return raw_prompt.strip()
-    return (f"In {repo}, start tracker action {a.get('id')} ({a.get('priority')}): "
-            f"{a.get('title')}. {_orient()}")
+def _prompt_for_action(repo: str, a: dict, raw_prompt: str, waiting_on: list[str] | None = None) -> str:
+    """The stored AI prompt only while the action is startable (todo / in
+    progress). A blocked or awaiting-deploy action gets a prompt for what it
+    actually needs, whatever the generator wrote months ago."""
+    return resolver.action_prompt(repo, a, raw_prompt, waiting_on)[1]
+
+
+_INFLIGHT_ACTION = {"merge": "review", "finish": "finish", "open_pr": "open_pr", "decide": "decide"}
 
 
 # ----------------------------------------------------------------------
@@ -139,14 +143,20 @@ def _links_for_inflight(i: dict) -> list[dict]:
 
 def build_do_next(inflight_items: list[dict] | None, trackers: dict | None,
                   summaries: dict | None, repos: list[dict],
-                  now: datetime.datetime | None = None) -> dict:
+                  now: datetime.datetime | None = None,
+                  all_repos: list[dict] | None = None) -> dict:
     """Rank everything actionable for `repos` (already group-scoped).
 
     inflight_items: the In Flight cache's items (any repos; scoped here).
     trackers: {"owner/name": tracker} from models.list_trackers().
-    summaries: {repo name: summary} from models.get_project_summaries().
+    summaries: {"owner/name" or legacy bare name: summary} from
+      models.get_project_summaries().
+    all_repos: every scanned repo, to tell which bare names two owners share
+      (defaults to `repos`). A bare-name summary for such a name can't be
+      attributed and is counted in result["unassigned"], never guessed.
     """
     now = now or _now()
+    ambiguous = resolver.ambiguous_names(all_repos if all_repos is not None else repos)
     trackers = trackers or {}
     summaries = summaries or {}
     # Archived repos are read-only on GitHub: nothing to do there. Forks keep
@@ -155,7 +165,6 @@ def build_do_next(inflight_items: list[dict] | None, trackers: dict | None,
     repos = [r for r in repos if r.get("archived") is not True]
     no_plan = {_full(r.get("owner", ""), r["name"]) for r in repos if r.get("fork") is True}
     in_scope = {_full(r.get("owner", ""), r["name"]): r for r in repos}
-    by_name = {r["name"]: r for r in repos}
     items: list[dict] = []
     busy: set[str] = set()       # repos with anything above PLANNED
     cleanup: dict[str, int] = {}  # full name -> merged branches to delete
@@ -176,6 +185,8 @@ def build_do_next(inflight_items: list[dict] | None, trackers: dict | None,
         when = i.get("last_activity_at") or ""
         items.append({
             "tier": tier, "label": TIER_LABELS[tier], "source": "inflight",
+            "action_type": _INFLIGHT_ACTION.get(tier, tier),
+            "repo_key": resolver.repo_key(in_scope[full]),
             "repo": i.get("repo", ""), "owner": i.get("owner", ""), "full_name": full,
             "title": i.get("topic") or i.get("branch", ""),
             "branch": i.get("branch", ""),
@@ -193,15 +204,19 @@ def build_do_next(inflight_items: list[dict] | None, trackers: dict | None,
         if full not in in_scope:
             continue
         repo = in_scope[full]
-        raw = {n.get("id"): n for n in (tracker.get("next_actions") or []) if isinstance(n, dict)}
+        raw_list = [n for n in (tracker.get("next_actions") or []) if isinstance(n, dict)]
+        raw = {n.get("id"): n for n in raw_list}
         for a in open_tracker_actions(tracker):
             pri, status = a.get("priority"), a.get("status")
+            row = raw.get(a.get("id")) or {}
+            waiting = resolver.open_prerequisites(row, raw_list)
             if status == "awaiting_deploy":
                 tier = "deploy"  # shipped in code: confirm it's live, whatever the priority
             elif pri not in ("P0", "P1"):
                 hidden_low += 1
                 continue
-            elif status == "blocked":
+            elif status == "blocked" or waiting:
+                # An open prerequisite blocks it just like a "blocked" click.
                 tier = "blocked"
             else:
                 tier = "p0" if pri == "P0" else "p1"
@@ -209,26 +224,33 @@ def build_do_next(inflight_items: list[dict] | None, trackers: dict | None,
                 # BLOCKED ranks below PLANNED: a repo whose only item is
                 # blocked still gets its planned step.
                 busy.add(full)
-            why = {"blocked": f"Blocked{': ' + a['status_note'] if a.get('status_note') else ''}.",
+            blocked_why = (f"Waiting on {', '.join(waiting)}." if waiting and status != "blocked"
+                           else f"Blocked{': ' + a['status_note'] if a.get('status_note') else ''}.")
+            why = {"blocked": blocked_why,
                    "deploy": "Shipped in code; confirm it's live, then mark it shipped in Tracker.",
                    }.get(tier, f"{pri} tracker action ({status.replace('_', ' ')})."
                          + (f" Note: {a['status_note']}" if a.get("status_note") else ""))
+            action_type, prompt = resolver.action_prompt(
+                repo["name"], a, row.get("prompt"), waiting if status != "blocked" else None)
             items.append({
                 "tier": tier, "label": TIER_LABELS[tier], "source": "tracker",
+                "action_type": action_type, "action_id": a.get("id", ""),
+                "repo_key": resolver.repo_key(repo),
                 "repo": repo["name"], "owner": repo.get("owner", ""), "full_name": full,
                 "title": strip_bidi(f"{a.get('id')} {a.get('title')}".strip()),
                 "branch": "", "why": why, "when": "", "age_days": None,
                 "links": [{"label": "TRACKER", "url": f"/tracker/{repo.get('owner', '')}/{repo['name']}",
                            "external": False}],
                 "session_url": "",
-                "prompt": _prompt_for_action(repo["name"], a, (raw.get(a.get("id")) or {}).get("prompt")),
+                "prompt": prompt,
                 "priority": pri,
             })
 
     planned = []
-    for name, s in summaries.items():
-        repo = by_name.get(name)
-        if not repo or not isinstance(s, dict):
+    for repo in repos:
+        name = repo["name"]
+        s = resolver.lookup_by_repo(summaries, repo, ambiguous)
+        if not isinstance(s, dict):
             continue
         full = _full(repo.get("owner", ""), name)
         steps = [x for x in (s.get("next_steps") or []) if isinstance(x, str) and x.strip()]
@@ -236,6 +258,7 @@ def build_do_next(inflight_items: list[dict] | None, trackers: dict | None,
             continue
         planned.append({
             "tier": "planned", "label": TIER_LABELS["planned"], "source": "summary",
+            "action_type": "plan", "repo_key": resolver.repo_key(repo),
             "repo": name, "owner": repo.get("owner", ""), "full_name": full,
             "title": strip_bidi(steps[0].strip()), "branch": "",
             "why": "First planned step from the Projects summary"
@@ -255,6 +278,7 @@ def build_do_next(inflight_items: list[dict] | None, trackers: dict | None,
         n, m = sum(cleanup.values()), len(cleanup)
         items.append({
             "tier": "cleanup", "label": TIER_LABELS["cleanup"], "source": "inflight",
+            "action_type": "cleanup", "repo_key": "",
             "repo": "", "owner": "", "full_name": "",
             "title": f"Delete {n} merged branch{'es' if n != 1 else ''} across {m} repo{'s' if m != 1 else ''}",
             "branch": "",
@@ -279,6 +303,9 @@ def build_do_next(inflight_items: list[dict] | None, trackers: dict | None,
         "hidden_low_priority": hidden_low,
         "planned_more": planned_more,
         "cleanup_branches": sum(cleanup.values()),
+        # Legacy bare-name summaries for a name two owners share: kept on
+        # disk for the owner to reconcile, never attributed by guesswork.
+        "unassigned": sorted(n for n in summaries if n in ambiguous),
     }
 
 

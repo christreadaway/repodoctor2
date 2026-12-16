@@ -32,6 +32,7 @@ import re
 import anthropic
 
 import github_client as gh
+import resolver
 from ai_analyzer import DEFAULT_MODEL, request_json
 from briefing import last_push_ts, _parse_ts
 
@@ -339,8 +340,12 @@ def _looks_unfinished(commits: list[dict]) -> bool:
 
 
 def session_token(repo: str, branch: str) -> str:
-    """Opaque URL-safe id for a session (repo + branch), so the client-side
-    generation queue can address one session without leaking '/' into a URL."""
+    """Opaque URL-safe id for a session, so the client-side generation queue
+    can address one session without leaking '/' into a URL.
+
+    `repo` is the FULL name ("owner/name"): with org repos scanned, a bare
+    name like "demo" can belong to two owners, and a bare-name token made the
+    summarize route recap whichever one the scan listed first."""
     raw = f"{repo}\x1f{branch}".encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
@@ -356,7 +361,28 @@ def decode_token(token: str) -> tuple[str, str] | None:
 
 
 def recap_key(repo: str, branch: str, window_key: str) -> str:
+    """`repo` is the full name; window_key comes from window_identity()."""
     return f"{repo}::{branch}::{window_key}"
+
+
+def legacy_recap_key(name: str, branch: str, window: "Window") -> str:
+    """The pre-identity key (bare name + the window's preset word). Read as
+    a fallback only for names no other owner uses."""
+    return f"{name}::{branch}::{window.key}"
+
+
+def window_identity(window: "Window") -> str:
+    """The window's real dates, not just its preset word. The default preset
+    is literally "yesterday", so keying recaps on it served Tuesday's recap
+    on Wednesday whenever the branch tip hadn't moved. Keyed on the preset
+    plus the local start date instead (the end of today / last3 / last7 is
+    "now", which would change on every request)."""
+    if window.preset == "date":
+        return window.key
+    since = window.since
+    if _LOCAL_TZ is not None and since.tzinfo is not None:
+        since = since.astimezone(_LOCAL_TZ)
+    return f"{window.preset}:{since.date().isoformat()}"
 
 
 # ----------------------------------------------------------------------
@@ -379,6 +405,10 @@ def classify_next(session: dict) -> tuple[str, str]:
 
     if pr:
         n = pr["number"]
+        if pr.get("draft") and pr.get("state") == "open" and not pr.get("merged"):
+            return ("finish",
+                    f"PR #{n} is a draft, so the work isn't finished. Pick it up "
+                    f"in Claude Code, finish it, then mark it ready for review.")
         if pr.get("merged"):
             when = f" on {pr['merged_at'][:10]}" if pr.get("merged_at") else ""
             return ("complete",
@@ -465,6 +495,7 @@ def _build_session(repo: dict, branch: str, is_default: bool, commits: list[dict
     here, after the caller has picked the session link from all of them."""
     owner = repo["owner"]
     name = repo["name"]
+    full = f"{owner}/{name}"
     commits = commits[:MAX_COMMITS]
     link = link or {}
     topic = (pr or {}).get("title") or branch_topic(branch)
@@ -472,6 +503,9 @@ def _build_session(repo: dict, branch: str, is_default: bool, commits: list[dict
     session = {
         "repo": name,
         "owner": owner,
+        "full_name": full,
+        "repo_id": repo.get("id") if isinstance(repo.get("id"), int) else None,
+        "repo_key": resolver.repo_key(repo),
         "html_url": repo.get("html_url", ""),
         "branch": branch,
         "is_default": is_default,
@@ -486,8 +520,9 @@ def _build_session(repo: dict, branch: str, is_default: bool, commits: list[dict
         "ahead_by": ahead_by,
         "behind_by": behind_by,
         "last_sha": commits[0]["sha"] if commits else (pr or {}).get("head_sha", ""),
-        "token": session_token(name, branch),
-        "recap_key": recap_key(name, branch, window.key),
+        "token": session_token(full, branch),
+        "recap_key": recap_key(full, branch, window_identity(window)),
+        "legacy_recap_key": legacy_recap_key(name, branch, window),
         # CONTRACT (read by other screens): always a str, "" when none.
         "session_url": safe_session_url(link.get("session_url")),
         "session_count": int(link.get("session_count") or 0),
@@ -500,22 +535,10 @@ def _build_session(repo: dict, branch: str, is_default: bool, commits: list[dict
 
 
 def _pr_view(pr: dict) -> dict:
-    """Compact, JSON-safe PR facts for a session card + prompt."""
-    return {
-        "number": pr.get("number"),
-        "title": strip_bidi((pr.get("title") or "").strip()),
-        "state": pr.get("state"),
-        "merged": bool(pr.get("merged_at")),
-        "merged_at": pr.get("merged_at") or "",
-        "closed_at": pr.get("closed_at") or "",
-        "merge_commit_sha": pr.get("merge_commit_sha") or "",
-        "created_at": pr.get("created_at") or "",
-        "updated_at": pr.get("updated_at") or "",
-        "html_url": pr.get("html_url", ""),
-        "base": (pr.get("base") or {}).get("ref", ""),
-        "head": (pr.get("head") or {}).get("ref", ""),
-        "head_sha": (pr.get("head") or {}).get("sha", ""),
-    }
+    """Compact, JSON-safe PR facts for a session card + prompt. One shape for
+    every screen (resolver.pr_view): it keeps `draft`, which this used to
+    drop, so Recent sessions called a draft "ready to merge"."""
+    return resolver.pr_view(pr)
 
 
 def _session_from_pr(client, repo: dict, pr_raw: dict, window: Window,
@@ -839,17 +862,31 @@ def summarize_session(api_key: str, session: dict, model: str = DEFAULT_MODEL) -
 
 
 def is_recap_stale(recap: dict | None, session: dict) -> bool:
-    """A recap is stale when the branch tip moved since it was written."""
+    """A recap is stale when what it was written against changed: the branch
+    tip, the PR's lifecycle (draft, open, merged, closed) or its base. A
+    merge with no new commit used to leave "Ready to review" on screen."""
     if not recap:
         return True
-    return recap.get("_source_sha", "") != (session.get("last_sha") or "")
+    current = resolver.recap_fingerprint(session)
+    stored = recap.get("_fingerprint")
+    if isinstance(stored, str) and stored:
+        return stored != current
+    return resolver.legacy_recap_fingerprint(recap, session) != current
 
 
-def attach_recaps(sessions: list[dict], recaps: dict) -> None:
+def attach_recaps(sessions: list[dict], recaps: dict, ambiguous: set[str] | None = None) -> None:
     """Attach a cached recap (if fresh) to each session, in place, and set a
-    `needs_summary` flag for the generation queue."""
+    `needs_summary` flag for the generation queue.
+
+    A recap saved under the old bare-name key is used only when no other
+    owner has a repo with that name (`ambiguous`); otherwise it stays on
+    disk untouched and the session asks for a new one."""
+    ambiguous = ambiguous or set()
     for s in sessions:
         recap = recaps.get(s["recap_key"])
+        legacy = s.get("legacy_recap_key")
+        if recap is None and legacy and s.get("repo") not in ambiguous:
+            recap = recaps.get(legacy)
         fresh = recap and not is_recap_stale(recap, s)
         s["recap"] = recap if fresh else None
         s["needs_summary"] = not fresh

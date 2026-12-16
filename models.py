@@ -904,7 +904,8 @@ INFLIGHT_LOG_PATH = os.path.join(DATA_DIR, "logs", "inflight.log")
 
 
 _INFLIGHT_STR_FIELDS = ("repo", "owner", "branch", "kind", "label", "topic", "text", "base",
-                        "branch_url", "html_url", "last_activity_at", "last_commit_at", "session_url")
+                        "branch_url", "html_url", "last_activity_at", "last_commit_at", "session_url",
+                        "full_name", "repo_key", "stale_since")
 
 
 def _clean_inflight_item(i: dict) -> dict:
@@ -920,6 +921,12 @@ def _clean_inflight_item(i: dict) -> dict:
     for k in ("pr", "merged_pr"):
         if not isinstance(i.get(k), dict):
             i[k] = None
+    if not isinstance(i.get("repo_id"), int) or isinstance(i.get("repo_id"), bool):
+        i["repo_id"] = None
+    if not i["full_name"] and i["owner"] and i["repo"]:
+        i["full_name"] = f"{i['owner']}/{i['repo']}"
+    if not i["repo_key"] and i["full_name"]:
+        i["repo_key"] = f"full:{i['full_name'].lower()}"
     for k in ("ahead_by", "behind_by", "age_days", "session_count"):
         if not isinstance(i.get(k), int) or isinstance(i.get(k), bool):
             i[k] = None if k != "session_count" else 0
@@ -947,6 +954,9 @@ def get_inflight() -> dict | None:
         data["failed_repos"] = []
     if not isinstance(data.get("truncated_repos"), dict):
         data["truncated_repos"] = {}
+    for k in ("capped_repos", "skipped_repos"):
+        if not isinstance(data.get(k), list):
+            data[k] = sorted(data["truncated_repos"]) if k == "capped_repos" else []
     return data
 
 

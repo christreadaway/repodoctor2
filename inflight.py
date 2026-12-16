@@ -31,6 +31,7 @@ import datetime
 import logging
 
 import github_client as gh
+import resolver
 from briefing import _parse_ts
 from sessions import (
     _normalize_commit, _looks_unfinished, branch_topic, _pr_view,
@@ -143,6 +144,9 @@ def _build_item(repo: dict, branch: str, pr: dict | None, comp: dict | None,
     item = {
         "repo": repo["name"],
         "owner": repo["owner"],
+        "full_name": f"{repo['owner']}/{repo['name']}",
+        "repo_id": repo.get("id") if isinstance(repo.get("id"), int) and not isinstance(repo.get("id"), bool) else None,
+        "repo_key": resolver.repo_key(repo),
         "html_url": repo.get("html_url", ""),
         "branch": branch,
         "branch_url": f"{repo.get('html_url', '')}/tree/{branch}" if repo.get("html_url") else "",
@@ -174,9 +178,8 @@ def _build_item(repo: dict, branch: str, pr: dict | None, comp: dict | None,
 
 
 def _pr_view_with_draft(pr_raw: dict) -> dict:
-    view = _pr_view(pr_raw)
-    view["draft"] = bool(pr_raw.get("draft"))
-    return view
+    """Kept for older imports: the shared PR view now always carries draft."""
+    return _pr_view(pr_raw)
 
 
 def gather_repo_inflight(client, repo: dict, now: datetime.datetime | None = None,
@@ -185,14 +188,24 @@ def gather_repo_inflight(client, repo: dict, now: datetime.datetime | None = Non
     owner, name = repo["owner"], repo["name"]
     default = repo.get("default_branch", "main")
 
-    branches = client.get_branches(owner, name)
-    pulls = client.get_pulls(owner, name, state="open")
+    # Strict: a failed page (rate limit, 5xx) raises, so gather_inflight
+    # records the repo as failed. A lenient read returned [] and the repo
+    # read as "nothing in flight", which also unlocked delete-merged.
+    branches = client.get_branches(owner, name, strict=True)
+    pulls = client.get_pulls(owner, name, state="open", strict=True)
     pr_by_head = {}
     # Raw PR bodies stay out of the cached item (they can be long); only the
     # session link parsed from them is kept.
     body_by_head: dict[str, str] = {}
+    forks = 0
     for pr_raw in pulls:
         head = (pr_raw.get("head") or {}).get("ref")
+        if head and resolver.pr_view(pr_raw)["is_fork"]:
+            # A fork's PR lives on someone else's branch. Matching it to a
+            # local branch that happens to share its name mixed two
+            # different pieces of work.
+            forks += 1
+            continue
         if head:
             pr_by_head[head] = _pr_view_with_draft(pr_raw)
             body_by_head[head] = pr_raw.get("body") or ""
@@ -205,6 +218,8 @@ def gather_repo_inflight(client, repo: dict, now: datetime.datetime | None = Non
     for pr_raw in client.get_pulls(owner, name, state="closed", sort="updated",
                                    direction="desc", max_pages=1):
         head = (pr_raw.get("head") or {}).get("ref")
+        if head and resolver.pr_view(pr_raw)["is_fork"]:
+            continue
         if head and pr_raw.get("merged_at") and head not in merged_by_head:
             merged_by_head[head] = _pr_view_with_draft(pr_raw)
             merged_body_by_head[head] = pr_raw.get("body") or ""
@@ -228,11 +243,16 @@ def gather_repo_inflight(client, repo: dict, now: datetime.datetime | None = Non
             out.append(_build_item(repo, bn, None, {"ahead_by": None, "behind_by": None, "commits": []},
                                    now, merged_pr=merged, pr_body=merged_body_by_head.get(bn)))
             continue
-        comp = client.compare_branches(owner, name, default, bn)
+        # Compare against the PR's own base. A PR into `release` compared
+        # with `main` could read "already merged" (ahead_by 0) and vanish.
+        base = (pr_by_head.get(bn) or {}).get("base") or default
+        comp = client.compare_branches(owner, name, base, bn)
         # An open PR's body first; a merged PR on the same head (new commits
         # pushed after the merge) still names the session that started it.
         out.append(_build_item(repo, bn, pr_by_head.get(bn), comp, now,
                                pr_body=body_by_head.get(bn) or merged_body_by_head.get(bn)))
+    if forks:
+        logger.info("inflight: %d fork PR(s) in %s/%s not matched to local branches", forks, owner, name)
     skipped = len(named) - len(out)
     if skipped:
         logger.warning("inflight: branch-compare cap (%d) reached for %s/%s — %d branch(es) not listed",
@@ -263,11 +283,13 @@ def gather_inflight(client, repos: list[dict], now: datetime.datetime | None = N
     now = now or _now()
     items: list[dict] = []
     skipped = 0
+    skipped_repos: list[str] = []
     failed: list[str] = []
     truncated: dict[str, int] = {}
     for repo in repos:
         if scan_fresh and _scan_shows_tidy(repo):
             skipped += 1
+            skipped_repos.append(f"{repo.get('owner')}/{repo.get('name')}")
             continue
         try:
             items.extend(gather_repo_inflight(client, repo, now, truncated))
@@ -284,7 +306,13 @@ def gather_inflight(client, repos: list[dict], now: datetime.datetime | None = N
         "repos_checked": len(repos) - skipped,
         "repos_skipped": skipped,
         "failed_repos": failed,
+        # Three different "partial" states, never merged into one: failed
+        # (GitHub couldn't be read), capped (more branches than
+        # MAX_BRANCH_COMPARES; some weren't checked) and skipped (a fresh
+        # scan showed only the default branch, so nothing was read).
         "truncated_repos": truncated,
+        "capped_repos": sorted(truncated),
+        "skipped_repos": skipped_repos,
     }
 
 

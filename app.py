@@ -42,6 +42,7 @@ import models
 import spec_cleaner
 import project_mapper
 import firestore_detector
+import resolver
 import tracker_data
 import tracker_generator
 import briefing
@@ -669,6 +670,7 @@ def _scan_error_entry(repo: dict, e: Exception) -> dict:
     """The row a repo gets when its scan fails: listed with zeros and the
     error, so one bad repo never sinks the whole scan."""
     return {
+        "id": repo.get("id") if isinstance(repo.get("id"), int) else None,
         "owner": repo["owner"]["login"],
         "name": repo["name"],
         "full_name": repo["full_name"],
@@ -5451,7 +5453,8 @@ def _save_generated_tracker(owner: str, name: str, tracker: dict, prior: dict | 
     with models._STORE_LOCK:
         current = _by_id(models.get_tracker(owner, name))
         before = _by_id(prior)
-        for aid, action in _by_id(tracker).items():
+        generated = _by_id(tracker)
+        for aid, action in generated.items():
             now = current.get(aid)
             if not now:
                 continue
@@ -5459,7 +5462,45 @@ def _save_generated_tracker(owner: str, name: str, tracker: dict, prior: dict | 
             if (now.get("status"), now.get("status_note")) != (was.get("status"), was.get("status_note")):
                 action["status"] = now.get("status")
                 action["status_note"] = now.get("status_note", "")
+        # A row the new generation left out still holds the owner's decision
+        # when they marked it blocked / in progress / awaiting deploy or wrote
+        # a note. Dropping it silently erased that decision. Carry it over,
+        # flagged, with references to rows that no longer exist removed so the
+        # tracker still validates. Shipped / dismissed rows are history and
+        # are not carried.
+        carried = _carry_decided_actions(tracker, current, generated)
+        if carried:
+            models.log_tracker_event("carry_forward", owner=owner, repo=name, ids=carried)
         models.save_tracker(owner, name, tracker)
+
+
+_DECIDED_STATUSES = ("blocked", "in_progress", "awaiting_deploy")
+
+
+def _carry_decided_actions(tracker: dict, current: dict, generated: dict) -> list[str]:
+    """Append to tracker["next_actions"] every on-disk action that the new
+    generation omitted and that carries a user decision. Returns the IDs."""
+    rows = tracker.setdefault("next_actions", [])
+    if not isinstance(rows, list):
+        rows = tracker["next_actions"] = []
+    carried: list[str] = []
+    for aid, old in current.items():
+        if aid in generated or old.get("status") in ("shipped", "dismissed"):
+            continue
+        if old.get("status") not in _DECIDED_STATUSES and not (old.get("status_note") or "").strip():
+            continue
+        rows.append({**old, "carried": True})
+        carried.append(aid)
+    if carried:
+        ids: set[str] = set()
+        for v in tracker_data.collect_existing_ids(tracker).values():
+            ids.update(v)
+        for row in rows:
+            if row.get("carried"):
+                for k in ("related_ids", "depends_on"):
+                    if isinstance(row.get(k), list):
+                        row[k] = [x for x in row[k] if x in ids and x != row.get("id")]
+    return carried
 
 
 @app.route("/tracker/<owner>/<name>/debug")

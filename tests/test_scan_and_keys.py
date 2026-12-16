@@ -154,6 +154,7 @@ def legacy_sequential_scan(client, repos, excluded):
             raise
         except Exception as e:
             results.append({
+                "id": repo.get("id") if isinstance(repo.get("id"), int) else None,
                 "owner": repo["owner"]["login"],
                 "name": repo["name"],
                 "full_name": repo["full_name"],
