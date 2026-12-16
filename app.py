@@ -760,14 +760,30 @@ def _scan_repos_parallel(client, repos: list[dict]) -> list[dict]:
     rows: list[dict | None] = [None] * len(repos)
     pool = ThreadPoolExecutor(max_workers=min(SCAN_MAX_WORKERS, len(repos)),
                               thread_name_prefix="scan")
+    # Set by the worker that hits the auth error, so queued repos stop at
+    # once instead of whenever the main thread wakes up to cancel them.
+    stop = threading.Event()
+
+    def one(repo):
+        if stop.is_set():
+            raise gh.GitHubAuthError("scan stopped after an auth error")
+        try:
+            return gh.scan_repo_lite(client, repo)
+        except gh.GitHubAuthError:
+            stop.set()
+            raise
     try:
-        futures = {pool.submit(gh.scan_repo_lite, client, repo): i
-                   for i, repo in enumerate(repos)}
+        futures = {pool.submit(one, repo): i for i, repo in enumerate(repos)}
         for fut in as_completed(futures):
             i = futures[fut]
             try:
                 rows[i] = fut.result()
             except gh.GitHubAuthError:
+                first = next((f.exception() for f in futures if f.done() and not f.cancelled()
+                              and isinstance(f.exception(), gh.GitHubAuthError)
+                              and "scan stopped" not in str(f.exception())), None)
+                if first is not None:
+                    raise first
                 raise
             except Exception as e:  # noqa: BLE001 - one repo must not sink the scan
                 logger.warning("Scan: %s failed: %s: %s", repos[i].get("full_name", "?"),

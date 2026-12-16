@@ -397,6 +397,17 @@ Report parsing with hostile input (script tags, bidi, a fake closing marker, a s
 5. `/next/debug` copy output is enough to diagnose a wrong pick without opening a file.
 6. The four docs above are current.
 
+## As built (Session 28)
+
+All four stages are built on `docs/focus-spec`. Where the build differs from the plan above:
+
+- Recap key uses the window preset plus its local start date, not the raw window key.
+- Delete merged branches refuses failed repos and stale rows but not capped repos, because each branch is checked live before deletion.
+- "Decision needed" is derived from stored evidence on every read (`focus.effective_task`) instead of written to the task, so a page view never writes.
+- Refresh is `POST /focus/refresh` (JSON with `js=1`) instead of `GET /api/focus/refresh`, for the same reason. Report evidence lives in `data/continuity_evidence.json`.
+- The Friday pilot panel also has its own page, `/next/pilot`.
+- Landing on Next Up applies only to a fresh open of the app, so the My Repos link keeps working.
+
 ## Questions for the owner
 
 Only the first one should hold up Stage 2.

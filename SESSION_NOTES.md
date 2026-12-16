@@ -1,11 +1,50 @@
 # REPODOCTOR2 - Session History & Project Status
 
 **Repository:** `repodoctor2`
-**Total Sessions Logged:** 27
-**Date Range:** 2025-02-14 to 2026-12-08
-**Last Updated:** 2026-12-08 (Session 27)
+**Total Sessions Logged:** 28
+**Date Range:** 2025-02-14 to 2026-12-16
+**Last Updated:** 2026-12-16 (Session 28)
 
 This file contains a complete history of Claude Code sessions for this repository and current project status. Sessions are listed in reverse chronological order (most recent first).
+
+---
+
+## Session 28 — 2026-12-16 (Focus: one answer on every screen, the Next Up strip, reports back from Claude)
+
+Branch: `docs/focus-spec`. Asked to plan the improvements in `RepoDoctor2-focus-spec.md` and `RepoDoctor2-continuity-plan.md`, then "3 project limit?" (answered: count chosen work, not every repo with an open branch), then "build out everything I need here". Built all four stages of `RepoDoctor2-build-plan.md`.
+
+### Decisions
+- **The limit counts chosen work.** A project counts when it has a task that needs you: open, or waiting on someone whose follow-up date has come. Work with Claude, parked work and the wider inventory don't count. Default 3, adjustable 1 to 6.
+- **Identity is the GitHub id, then owner/name.** A bare name is never an identity; stores keyed by name write owner/name only when two owners share it, so existing data keeps working.
+- **Recap key** is owner/name, branch and the window preset plus its local start date (not the raw window key, which changed every day).
+- **A "Decision needed" report is derived on read,** not written: the selector treats a handed-off task whose report asks a question (and that you haven't answered since) as your decision. That keeps "a GET never writes" true.
+- **Report evidence lives in `data/continuity_evidence.json`** (regenerable cache). PR links and delivery records live in `~/.repodoctor/continuity.json`, written only by POSTs.
+- **Delete merged branches does not refuse capped repos** (each branch is verified live), only failed repos and stale rows. Deviation from the plan, on purpose.
+- **Land on Next Up** applies only to a fresh open of the app (no Referer), so the My Repos link still works.
+
+### What we built
+- `resolver.py` (Stage 1): repo keys, PR view and lifecycle, recap fingerprint, `action_prompt`, `primary_action`, `other_sessions`. Used by sessions, inflight, nextup, resume, briefing, program and portfolio.
+- `continuity.py`: task store with `RD-XXXX` refs, revision-checked edits, conflicts, decisions with supersedes, defer, verify, cancel, park, restore, swap, undo, ideas, start intents, return card, handoff, PR linking.
+- `focus.py`: the pure selector, evidence from In Flight plus refresh reads, `effective_task`.
+- `report.py`: `parse_report`, `find_ref`, `refresh`, `ci_state`, `agent_status`.
+- `pilot.py`: the Friday numbers from `pilot.log`.
+- `app.py`: `/focus/task`, `/focus/task/<id>/<action>` (select, decide, checkpoint, defer, ack, verify, cancel, park, restore, handoff, take-back, edit, link), `/focus/start`, `/focus/idea`, `/focus/undo`, `/focus/settings`, `/focus/refresh`, `/next/debug`, `/next/pilot`, Focus cards on Resume, the phone digest (`_focus_digest`), landing preference.
+- Templates: `_focus_strip.html`, `focus_debug.html`, `focus_pilot.html`, `_pilot_panel.html`; Focus screen in `snapshot/body.html`; Friday panel on `review.html`.
+- Logs: `data/logs/continuity.log`, `data/logs/pilot.log` (ids, refs, codes only).
+
+### Current status
+- ✅ 1,356 tests passing (was 1,175), including the 12 acceptance tests unmodified.
+- ✅ Chromium at 390px and 1280px: strip, challenge, save, debug and pilot pages; no horizontal scroll, no console errors.
+- 🚧 Not yet run against the real GitHub accounts or a real report from Claude Code on the web.
+
+### Next steps
+1. On the Mac: WORK ON THIS on a Do next row, COPY HANDOFF into Claude Code on the web, then REFRESH REPORTS after the draft PR appears. Check the report shows and the PR links.
+2. Run the pilot week. On Friday, read the panel on Weekly review: is the median time to a first action under 30 seconds, and did ideas wait instead of starting?
+3. Decide whether groups and category badges should also move to owner/name keys.
+
+### Questions / blockers
+- Default owner minutes (decision 5, review 15, verify 20): keep or change?
+- The phone digest shows titles and counts only. Say so if it should ever show decision text.
 
 ---
 

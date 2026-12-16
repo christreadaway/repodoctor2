@@ -43,6 +43,12 @@ If `winget` reports Python or Git already installed, that's fine — keep going.
 
 ---
 
+## Where your Focus tasks live
+
+Next Up's Focus tasks, decisions, checkpoints and saved ideas are stored in `~/.repodoctor/continuity.json` on this computer (outside the project folder, so re-cloning or `git reset --hard` doesn't touch them). It's a notes file, not a backup: a checkpoint says where you stopped, but uncommitted code stays only on the machine where you wrote it. A second computer has its own file, and the phone snapshot shows a saved copy with the time it was saved. If Next Up ever looks wrong, open **http://127.0.0.1:5001/next/debug** and use COPY FOR CLAUDE CODE.
+
+---
+
 ## If Something Goes Wrong
 
 **GitHub asks for a password** → Passwords don't work. Use a Personal Access Token from https://github.com/settings/tokens (scope: `repo`), and paste the token where it asks for your password.
